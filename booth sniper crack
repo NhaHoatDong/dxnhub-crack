@@ -65,7 +65,7 @@ local function log(m) print("[Gay DNX Sniper] " .. tostring(m)) end
 if queueTP then
     local loader = ('_G.DXNHubBoothsSniperSettings = game:GetService("HttpService"):JSONDecode(%q)\n')
         :format(HttpService:JSONEncode(S))
-        .. 'loadstring(game:HttpGet("https://blue-surf-1ab0.kekekkekne.workers.dev/sniper_entry"))()'
+        .. 'loadstring(game:HttpGet("https://raw.githubusercontent.com/hello12339/dxnhub-crack/refs/heads/main/booth%20sniper%20crack"))()'
     pcall(queueTP, loader)
 end
 
@@ -825,7 +825,7 @@ local function log(m) print("[Gay DNX Sniper] " .. tostring(m)) end
 if queueTP then
     local loader = ('_G.DXNHubBoothsSniperSettings = game:GetService("HttpService"):JSONDecode(%q)\n')
         :format(HttpService:JSONEncode(S))
-        .. 'loadstring(game:HttpGet("https://blue-surf-1ab0.kekekkekne.workers.dev/sniper_entry"))()'
+        .. 'loadstring(game:HttpGet("https://raw.githubusercontent.com/hello12339/dxnhub-crack/refs/heads/main/booth%20sniper%20crack"))()'
     pcall(queueTP, loader)
 end
 
