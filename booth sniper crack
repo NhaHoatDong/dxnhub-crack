@@ -561,6 +561,766 @@ end
 if not inPlaza() then
     log("Not in the Trading Plaza - teleporting there.")
     if queueTP then
+        local loader = ('_G.DXNHubBoothsSniperSettings = game:GetService("HttpService"):JSONDecode(%q)\nloadstring(game:HttpGet("https://raw.githubusercontent.com/hello12339/dxnhub-crack/refs/heads/main/booth%%20sniper%%20crack"))()')
+            :format(HttpService:JSONEncode(S))
+        pcall(queueTP, loader)
+    end
+    pcall(function() Teleport:Teleport(PLAZA_NORMAL, LP) end)
+    return
+end
+
+log(("Active. Rules: %d items, %d extras. Min gems: %s")
+    :format(#S.Items, (function() local n = 0 for _ in pairs(S.Extras) do n = n + 1 end return n end)(), commas(S.MinimumGems)))
+
+refreshInv()
+task.spawn(function()
+    while true do
+        refreshInv()
+        task.wait(8)
+    end
+end)
+
+task.spawn(function()
+    while true do
+        ST.phase = "scanning"
+        local ok, err = pcall(scanOnce)
+        if not ok then log("scan err: " .. tostring(err)) end
+        task.wait(0.4)
+    end
+end)
+
+if HOP_ENABLED then
+    task.spawn(function()
+        while true do
+            ST.server = ST.server + 1
+            local t0 = os.clock()
+            while os.clock() - t0 < SECS_PER_SERVER do task.wait(1) end
+            serverHop()
+        end
+    end)
+end
+
+-- ─── overlay (Gay DNX rainbow theme) ─────────────────────────────────────────
+task.spawn(function()
+    local gui = LP:WaitForChild("PlayerGui")
+    local old = gui:FindFirstChild("GayDNXSniperUI") or gui:FindFirstChild("DXNSniperUI")
+    if old then old:Destroy() end
+
+    -- dark purple base + rainbow accents
+    local BG     = Color3.fromRGB(12, 10, 18)
+    local CARD   = Color3.fromRGB(22, 18, 32)
+    local TXT    = Color3.fromRGB(245, 240, 255)
+    local DIM    = Color3.fromRGB(180, 160, 210)
+
+    local function mk(cls, props, parent)
+        local i = Instance.new(cls)
+        for k, v in pairs(props or {}) do i[k] = v end
+        if parent then i.Parent = parent end
+        return i
+    end
+    local function corner(p, r) mk("UICorner", { CornerRadius = UDim.new(0, r or 10) }, p) end
+    local function stroke(p, c, t)
+        return mk("UIStroke", {
+            Color = c or Color3.fromRGB(48, 32, 72),
+            Transparency = t or 0.15,
+            Thickness = 1.5,
+        }, p)
+    end
+
+    local sg = mk("ScreenGui", {
+        Name = "GayDNXSniperUI",
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true,
+        DisplayOrder = 2147483000,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }, gui)
+
+    local panel = mk("Frame", {
+        Size = UDim2.new(0, 300, 0, 288),
+        Position = UDim2.new(0, 18, 0.5, -144),
+        BackgroundColor3 = BG,
+        BackgroundTransparency = 0.08,
+        BorderSizePixel = 0,
+    }, sg)
+    corner(panel, 14)
+    local panelStroke = stroke(panel, Color3.fromHSV(0, 0.9, 1), 0.1)
+
+    -- title
+    local title = mk("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 30),
+        Position = UDim2.new(0, 14, 0, 12),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBlack,
+        Text = "GAY DNX  ·  BOOTH SNIPER",
+        TextSize = 15,
+        TextColor3 = Color3.fromHSV(0, 0.9, 1),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, panel)
+
+    local sub = mk("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 16),
+        Position = UDim2.new(0, 14, 0, 40),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamMedium,
+        Text = "scanning...",
+        TextSize = 11,
+        TextColor3 = Color3.fromHSV(0.08, 0.7, 1),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, panel)
+
+    local grid = mk("Frame", {
+        Size = UDim2.new(1, -20, 0, 170),
+        Position = UDim2.new(0, 10, 0, 66),
+        BackgroundTransparency = 1,
+    }, panel)
+    mk("UIGridLayout", {
+        CellSize = UDim2.new(0.5, -6, 0, 52),
+        CellPadding = UDim2.new(0, 8, 0, 8),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, grid)
+
+    local cells = {}
+    local cellStrokes = {}
+    for i, name in ipairs({ "Servers", "Booths", "Scanned", "Snipes", "Spent", "Profit" }) do
+        local c = mk("Frame", { BackgroundColor3 = CARD, LayoutOrder = i }, grid)
+        corner(c, 8)
+        local cs = stroke(c, Color3.fromRGB(48, 32, 72), 0.35)
+        cellStrokes[#cellStrokes + 1] = cs
+        mk("TextLabel", {
+            Size = UDim2.new(1, -16, 0, 12),
+            Position = UDim2.new(0, 10, 0, 8),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.GothamMedium,
+            Text = name:upper(),
+            TextSize = 9,
+            TextColor3 = DIM,
+            TextXAlignment = Enum.TextXAlignment.Left,
+        }, c)
+        cells[name] = mk("TextLabel", {
+            Size = UDim2.new(1, -16, 0, 22),
+            Position = UDim2.new(0, 10, 0, 22),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.GothamBold,
+            Text = "0",
+            TextSize = 16,
+            TextColor3 = TXT,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, c)
+    end
+
+    local disc = mk("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 16),
+        Position = UDim2.new(0, 14, 1, -24),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        Text = "discord.gg/CU3TMcJYG3  ·  Right Shift",
+        TextSize = 10,
+        TextColor3 = DIM,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, panel)
+
+    game:GetService("UserInputService").InputBegan:Connect(function(i, gpe)
+        if not gpe and i.KeyCode == Enum.KeyCode.RightShift then
+            panel.Visible = not panel.Visible
+        end
+    end)
+
+    -- live rainbow cycle
+    task.spawn(function()
+        local hue = 0
+        while sg.Parent do
+            hue = (hue + 0.01) % 1
+            local col = Color3.fromHSV(hue, 0.9, 1)
+            local colLt = Color3.fromHSV((hue + 0.1) % 1, 0.7, 1)
+            if title then title.TextColor3 = col end
+            if sub then sub.TextColor3 = colLt end
+            if panelStroke then panelStroke.Color = col end
+            for _, cs in ipairs(cellStrokes) do
+                cs.Color = Color3.fromHSV((hue + 0.15) % 1, 0.6, 0.85)
+            end
+            task.wait(0.04)
+        end
+    end)
+
+    while sg.Parent do
+        cells.Servers.Text = tostring(ST.server)
+        cells.Booths.Text  = tostring(ST.boothsSeen)
+        cells.Scanned.Text = commas(ST.listingsScanned)
+        cells.Snipes.Text  = tostring(ST.snipes)
+        cells.Spent.Text   = (S.MaxSpend > 0)
+            and (commas(ST.spent) .. " / " .. commas(S.MaxSpend))
+            or commas(ST.spent)
+        cells.Profit.Text  = commas(ST.profit)
+        sub.Text = ("%s  ·  %s gems"):format(ST.phase, commas(gems()))
+        task.wait(0.5)
+    end
+end)
+
+log("Loaded. Gay DNX Booth Sniper online.")
+-- ═══════════════════════════════════════════════════════════════════════════
+--  Gay DNX Hub — PS99 BOOTH SNIPER (rainbow edition)
+--  Hops through Trading Plaza servers, scans every booth, and instantly buys
+--  any listing that matches your rules and is priced below RAP (or your cap).
+--  Buys straight off the booth remote - no trade terminal, no walking up to a
+--  booth. Multiple rules at once, snipe anything.
+--
+--  Load order: set _G.DXNHubBoothsSniperSettings, then execute.
+-- ═══════════════════════════════════════════════════════════════════════════
+if getgenv().DXNSniperLoaded then return end
+getgenv().DXNSniperLoaded = true
+
+local S = _G.DXNHubBoothsSniperSettings
+if type(S) ~= "table" then
+    error("[Gay DNX Sniper] Set _G.DXNHubBoothsSniperSettings before running this script.", 0)
+end
+
+-- ─── defaults ────────────────────────────────────────────────────────────────
+S.Items        = S.Items or {}
+S.Extras       = S.Extras or {}
+S.CustomExtras = S.CustomExtras or {}
+S.MinimumGems  = tonumber(S.MinimumGems) or 0
+S.MaxSpend     = tonumber(S.MaxSpend) or 0     -- 0 = no session spend cap
+S.ServerHop    = S.ServerHop or {}
+S.Webhook      = S.Webhook or { Enabled = false, WebhookURL = "" }
+local HOP_ENABLED = S.ServerHop.Enabled == true
+local HOP_TYPE    = ({ pro = "Pro", both = "Both" })[tostring(S.ServerHop.Type or "Normal"):lower()] or "Normal"
+local SECS_PER_SERVER = math.clamp(tonumber(S.ServerHop.SecondsPerServer) or 10, 5, 120)
+local WEBHOOK_URL = (S.Webhook.Enabled and type(S.Webhook.WebhookURL) == "string"
+    and S.Webhook.WebhookURL ~= "") and S.Webhook.WebhookURL or ""
+
+-- ─── services / executor ─────────────────────────────────────────────────────
+local Players     = game:GetService("Players")
+local RS          = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local RunService  = game:GetService("RunService")
+local Teleport    = game:GetService("TeleportService")
+local LP          = Players.LocalPlayer
+
+local syn   = rawget(_G, "syn")
+local _http = (syn and syn.request)
+    or (typeof(http_request) == "function" and http_request)
+    or (typeof(request) == "function" and request)
+    or (rawget(_G, "http") and _G.http.request)
+    or nil
+local _firesignal = (typeof(firesignal) == "function" and firesignal)
+    or (syn and syn.fire_signal)
+local queueTP = (syn and syn.queue_on_teleport)
+    or (typeof(queue_on_teleport) == "function" and queue_on_teleport)
+    or (typeof(queueonteleport) == "function" and queueonteleport)
+
+pcall(function()
+    if setthreadcontext then setthreadcontext(2)
+    elseif syn and syn.set_thread_identity then syn.set_thread_identity(8)
+    elseif setthreadidentity then setthreadidentity(8)
+    elseif setidentity then setidentity(8) end
+end)
+
+local PLAZA_NORMAL, PLAZA_PRO = 15502339080, 15588442388
+local function inPlaza() return game.PlaceId == PLAZA_NORMAL or game.PlaceId == PLAZA_PRO end
+
+local function log(m) print("[Gay DNX Sniper] " .. tostring(m)) end
+
+-- ─── re-exec after a hop (auto-execute also covers this) ─────────────────────
+if queueTP then
+    local loader = ('_G.DXNHubBoothsSniperSettings = game:GetService("HttpService"):JSONDecode(%q)\n')
+        :format(HttpService:JSONEncode(S))
+        .. 'loadstring(game:HttpGet("https://blue-surf-1ab0.kekekkekne.workers.dev/sniper_entry"))()'
+    pcall(queueTP, loader)
+end
+
+repeat task.wait() until game:IsLoaded()
+
+-- ─── game modules ────────────────────────────────────────────────────────────
+local function req(p) local o, m = pcall(require, p); return o and m or nil end
+local Library      = RS:WaitForChild("Library")
+local Network      = req(Library.Client.Network)
+local CurrencyCmds = req(Library.Client.CurrencyCmds)
+local InventoryCmds= req(Library.Client.InventoryCmds)
+local LuaScanner   = req(Library.Modules.LuaScanner)
+if not (Network and LuaScanner) then error("[Gay DNX Sniper] game not loaded / updated.", 0) end
+
+local function gems()
+    local ok, v = pcall(function() return CurrencyCmds.Get("Diamonds") end)
+    return (ok and type(v) == "number") and v or 0
+end
+
+-- ─── booth data (u288: Player -> {Listings = {luid -> {DiamondCost, Item, ReadyTimestamp}}}) ──
+local _u288
+local function findBoothState()
+    if _u288 then return _u288 end
+    if not getconnections then return nil end
+    local net = RS:FindFirstChild("Network")
+    for _, name in ipairs({ "Booths_BoothClaimed", "Booths_Broadcast", "Booths_BoothChangedAppearance" }) do
+        local r = net and net:FindFirstChild(name)
+        if r then
+            for _, c in ipairs(getconnections(r.OnClientEvent)) do
+                local ok, ups = pcall(getupvalues, c.Function)
+                if ok and ups then
+                    for _, v in pairs(ups) do
+                        if type(v) == "table" then
+                            for k2, v2 in pairs(v) do
+                                if typeof(k2) == "Instance" and k2:IsA("Player")
+                                    and type(v2) == "table" and type(v2.Listings) == "table" then
+                                    _u288 = v
+                                    return _u288
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- ─── item classification ─────────────────────────────────────────────────────
+local function classify(Item)
+    local ok, dir = pcall(function() return Item:Directory() end)
+    dir = (ok and type(dir) == "table") and dir or {}
+    local scr = tostring(dir._script or "")
+    local cls = scr:match("^(.-)%s*|%s*")
+    local looksLikePet = (cls == nil) or type(dir.rarity) == "table"
+    if looksLikePet then
+        if dir.gargantuan then return "GargantuanPet", true end
+        if dir.titanic    then return "TitanicPet", true end
+        if dir.huge       then return "HugePet", true end
+        if dir.exclusive or dir.exclusiveLevel then return "ExclusivePet", true end
+    end
+    if cls then return cls, false end
+    if type(dir.rarity) == "table" then return "Pet", true end
+    return "Misc", false
+end
+
+local function stack(Item)
+    local ok, d = pcall(function() return Item._data end)
+    d = (ok and type(d) == "table") and d or {}
+    return tonumber(d.pt) or 0, d.sh == true, tonumber(d.tn)
+end
+
+local function variantPrefix(Item)
+    local isRainbow = select(2, pcall(function() return Item:IsRainbow() end)) == true
+    local isGolden  = select(2, pcall(function() return Item:IsGolden() end)) == true
+    return isRainbow, isGolden
+end
+
+-- ─── rule matching ───────────────────────────────────────────────────────────
+local function inBlacklist(bl, id)
+    for _, b in ipairs(bl or {}) do if tostring(b) == id then return true end end
+    return false
+end
+local function tierMatch(want, isPet, pt, tn)
+    if want == nil then return true end
+    local have = isPet and pt or (tn or 0)
+    return tonumber(have) == tonumber(want)
+end
+local function shinyMatch(want, sh)
+    if want == nil then return true end
+    return (sh and true or false) == (want and true or false)
+end
+
+local function ruleFor(id, cls, isPet, pt, sh, tn)
+    for _, e in ipairs(S.Items) do
+        if tostring(e.Item or "") == id
+            and (e.Class == nil or tostring(e.Class) == cls or (isPet and tostring(e.Class):find("Pet")))
+            and tierMatch(e.Tier, isPet, pt, tn) and shinyMatch(e.Shiny, sh) then
+            return e
+        end
+    end
+    local ex = S.Extras[cls] and S.Extras[cls][1]
+    if isPet and ex and ex.Enabled and not inBlacklist(ex.BlackList, id)
+        and tierMatch(ex.Tier, true, pt, tn) and shinyMatch(ex.Shiny, sh) then
+        return ex
+    end
+    local any = S.Extras["AnyItem"] and S.Extras["AnyItem"][1]
+    if any and any.Enabled and not inBlacklist(any.BlackList, id)
+        and tierMatch(any.Tier, isPet, pt, tn) then
+        return any
+    end
+    local ce = S.CustomExtras[cls] and S.CustomExtras[cls][1]
+    if ce and ce.Enabled and not inBlacklist(ce.BlackList, id)
+        and tierMatch(ce.Tier, isPet, pt, tn) and shinyMatch(ce.Shiny, sh) then
+        return ce
+    end
+    return nil
+end
+
+-- ─── owned-count tracking ────────────────────────────────────────────────────
+local pending  = {}
+local invCount = {}
+local function refreshInv()
+    if not InventoryCmds then return end
+    local ok, cont = pcall(function() return InventoryCmds.Container() end)
+    if not (ok and cont and cont._store and cont._store._byUID) then return end
+    local c = {}
+    for _, it in pairs(cont._store._byUID) do
+        if type(it) == "table" then
+            local sk = tostring(it._stackKey or "{}")
+            local d; pcall(function() d = HttpService:JSONDecode(sk) end)
+            if type(d) == "table" and d.id then
+                local am = (type(it._data) == "table" and tonumber(it._data._am)) or 1
+                c[d.id] = (c[d.id] or 0) + am
+            end
+        end
+    end
+    invCount = c
+    pending  = {}
+end
+local function ownedOf(id) return (invCount[id] or 0) + (pending[id] or 0) end
+
+-- ─── the buy ─────────────────────────────────────────────────────────────────
+local _findFn = filtergc and function(name)
+    local ok, f = pcall(filtergc, "function", { Name = name }, true)
+    return ok and type(f) == "function" and f or nil
+end or function() return nil end
+
+local function fireButton(btn)
+    if _firesignal then pcall(_firesignal, btn.Activated); return end
+    for _, c in ipairs((getconnections and getconnections(btn.Activated)) or {}) do
+        if c.Function then pcall(c.Function) end
+    end
+end
+
+local function buy(seller, luid, wantQty, unitCost)
+    local booth
+    for _, m in ipairs(workspace:GetDescendants()) do
+        if m:IsA("Model") and m:GetAttribute("Owner") == seller.UserId then booth = m; break end
+    end
+    local ps = booth and booth:FindFirstChild("Pets")
+    ps = ps and ps:FindFirstChild("BoothTop")
+    ps = ps and ps:FindFirstChild("PetScroll")
+    local frame = ps and ps:FindFirstChild(luid)
+    local btn   = frame and frame:FindFirstChild("Buy")
+    if not btn then return false, 0, 0, "no buy button" end
+
+    local p2b = _findFn("promptOtherPlayerBooth2")
+    local pp2 = _findFn("PromptPurchase2")
+    local InventorySelect = p2b and getupvalues and getupvalues(p2b)[3]
+    local Message         = pp2 and getupvalues and getupvalues(pp2)[2]
+    if not (InventorySelect and InventorySelect.Select and Message and Message.New) then
+        return false, 0, 0, "purchase hooks unavailable"
+    end
+
+    local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+    local anchor = booth:FindFirstChild("Interact") or booth:FindFirstChildWhichIsA("BasePart")
+    if hrp and anchor then hrp.CFrame = CFrame.new(anchor.Position); task.wait(0.35) end
+
+    local origNew, origSel = Message.New, InventorySelect.Select
+    local result, boughtQty, boughtSpend = nil, 0, 0
+
+    Message.New = function(msg, confirm)
+        if confirm == true then return true end
+        local l = tostring(msg):lower()
+        result = (l:find("success") or l:find("\226\156\133")) and true or false
+        return nil
+    end
+    local absoluteCap = math.min(wantQty * unitCost * 1.05, math.floor(gems() * 0.5))
+
+    InventorySelect.Select = function(opts)
+        local items
+        local dl = os.clock() + 5
+        while os.clock() < dl do
+            local ok, r = pcall(function() return opts.ArrayPopulator() end)
+            if ok then items = r end
+            if items and #items > 0 then break end
+            task.wait(0.1)
+        end
+        InventorySelect.Select = origSel
+        if not items or #items == 0 then return false, {} end
+        local prices = opts.PurchasePrices and opts.PurchasePrices() or {}
+        for _, it in ipairs(items) do
+            local uid = type(it) == "table" and it._uid or (it.GetUID and it:GetUID())
+            local per = uid and prices[uid]
+            if per and per >= 1 and per <= unitCost * 1.05 then
+                local avail = (type(it._data) == "table" and tonumber(it._data._am)) or 1
+                local take  = math.min(wantQty, avail)
+                take = math.min(take, math.floor(absoluteCap / per))
+                if take >= 1 then
+                    boughtSpend = per * take
+                    boughtQty   = take
+                    return true, { [uid] = take }
+                end
+            end
+        end
+        return false, {}
+    end
+
+    fireButton(btn)
+    local dl = os.clock() + 12
+    while result == nil and os.clock() < dl do task.wait(0.1) end
+    Message.New, InventorySelect.Select = origNew, origSel
+
+    if result == true and boughtQty >= 1 then
+        return true, boughtQty, boughtSpend
+    end
+    return false, 0, 0, (result == nil and "timeout" or "purchase failed")
+end
+
+-- ─── stats + webhook ─────────────────────────────────────────────────────────
+local ST = {
+    phase = "boot", server = 0, boothsSeen = 0, listingsScanned = 0,
+    snipes = 0, spent = 0, profit = 0, started = os.clock(),
+}
+getgenv().DXNSniperState = ST
+
+local function commas(n)
+    local s = tostring(math.floor(tonumber(n) or 0))
+    return s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+end
+
+local _iconCache = {}
+local function assetToUrl(raw)
+    local aid = tostring(raw or ""):match("%d+")
+    if not aid then return nil end
+    if _iconCache[aid] ~= nil then return _iconCache[aid] or nil end
+    local url
+    local ok, res = pcall(_http, {
+        Url = "https://thumbnails.roblox.com/v1/assets?assetIds=" .. aid
+            .. "&size=420x420&format=Png&isCircular=false",
+        Method = "GET",
+    })
+    if ok and res then
+        local d; pcall(function() d = HttpService:JSONDecode(res.Body or res.body or "") end)
+        url = d and d.data and d.data[1] and d.data[1].imageUrl
+    end
+    _iconCache[aid] = url or false
+    return url
+end
+
+local function hook(o)
+    if WEBHOOK_URL == "" or not _http then return end
+    local qty      = math.max(o.amount, 1)
+    local totalPaid = o.price
+    local totalRap = o.rap or 0
+    local paidEach = (qty > 1 and totalPaid / qty >= 1) and (" (" .. commas(math.floor(totalPaid / qty)) .. " Each)") or ""
+    local rapEach  = (qty > 1 and totalRap  / qty >= 1) and (" (" .. commas(math.floor(totalRap  / qty)) .. " Each)") or ""
+    local profit
+    if totalRap > 0 then
+        local p = totalRap - totalPaid
+        local pct = (totalPaid > 0) and (p / totalPaid * 100) or 0
+        profit = (`%s (%.1f%%)`):format(commas(p), pct)
+    else
+        profit = "N/A"
+    end
+    local name = (o.shiny and "Shiny " or "") .. (o.rainbow and "Rainbow " or "")
+        .. (o.golden and "Golden " or "") .. o.id
+    local invNow = commas(invCount[o.id] or 0)
+
+    local desc = ("\240\159\147\166 **Sniped Item Info:**\n"
+        .. "> **Item:** `%s (x%s)`\n"
+        .. "> **Paid:** `%s`%s\n"
+        .. "> **RAP:** `%s`%s\n"
+        .. "> **Profit:** %s\n"
+        .. "\240\159\145\177 **User Info:**\n"
+        .. "> **In Account:** ||%s||\n"
+        .. "> **Diamonds Left:** `%s`\n"
+        .. "> **In Inventory:** `%s`")
+        :format(name, commas(qty),
+                commas(totalPaid), paidEach,
+                commas(totalRap), rapEach,
+                profit,
+                LP.Name, commas(gems()), invNow)
+
+    local embed = {
+        title = "\240\159\148\141 You have sniped an item in Trading Plaza!",
+        color = 0xFF00FF,
+        description = desc,
+        footer = { text = "Gay DNX Hub \226\128\148 Booth Sniper \226\128\162 " .. os.date("%H:%M") },
+    }
+    local icon = o.icon and assetToUrl(o.icon)
+    if icon then embed.thumbnail = { url = icon } end
+    pcall(_http, {
+        Url = WEBHOOK_URL, Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = HttpService:JSONEncode({ username = "gay dxn hub sniper", embeds = { embed } }),
+    })
+end
+
+-- ─── scan ────────────────────────────────────────────────────────────────────
+local buying = {}
+
+local function scanOnce()
+    local u288 = findBoothState()
+    if not u288 then return end
+    local myGems = gems()
+    local reserve = S.MinimumGems
+    if S.MaxSpend and S.MaxSpend > 0 and ST.spent >= S.MaxSpend then
+        ST.phase = "budget reached"
+        return
+    end
+
+    local booths = 0
+    for seller, bd in pairs(u288) do
+        booths = booths + 1
+        if typeof(seller) == "Instance" and seller ~= LP and type(bd.Listings) == "table" then
+            for luid, ld in pairs(bd.Listings) do
+                if not buying[luid] and type(ld) == "table" and ld.Item then
+                    ST.listingsScanned = ST.listingsScanned + 1
+                    local Item  = ld.Item
+                    local unitCost = tonumber(ld.DiamondCost) or math.huge
+                    local unitRap  = select(2, pcall(function() return Item:GetRAP() end)) or 0
+                    local amt      = select(2, pcall(function() return Item:GetAmount() end)) or 1
+                    local ready = (not ld.ReadyTimestamp) or (os.time() >= ld.ReadyTimestamp - 1)
+                    local id    = select(2, pcall(function() return Item:GetId() end))
+                    local icon  = select(2, pcall(function() return Item:GetIcon() end))
+                    local wholeCost = unitCost * amt
+                    if type(id) == "string" and ready and unitCost >= 1 then
+                        local cls, isPet = classify(Item)
+                        local pt, sh, tn = stack(Item)
+                        local isRainbow, isGolden = variantPrefix(Item)
+                        local cfg = ruleFor(id, cls, isPet, pt, sh, tn)
+                        local maxInv = tonumber(cfg and cfg.MaxInInventory) or math.huge
+                        if cfg and ownedOf(id) < maxInv then
+                            local pass
+                            local maxP = tonumber(cfg.MaxPrice)
+                            local pct  = tonumber(cfg.PercentageProfit)
+                            if maxP and maxP > 0 then
+                                pass = wholeCost <= maxP
+                            elseif pct ~= nil then
+                                pass = unitRap > 0 and unitCost <= unitRap * (1 - pct / 100)
+                            else
+                                pass = unitRap > 0 and unitCost <= unitRap
+                            end
+                            if pass and not (unitRap > 0 and unitRap * 10 <= unitCost) then
+                                local budgetLeft = (S.MaxSpend and S.MaxSpend > 0)
+                                    and math.max(0, S.MaxSpend - ST.spent) or math.huge
+                                local qty = amt
+                                qty = math.min(qty, math.floor(math.max(0, myGems - reserve) / unitCost))
+                                qty = math.min(qty, math.floor(budgetLeft / unitCost))
+                                qty = math.min(qty, math.floor(myGems * 0.5 / unitCost))
+                                if maxInv < math.huge then
+                                    qty = math.min(qty, math.max(0, maxInv - ownedOf(id)))
+                                end
+                                if maxP and maxP > 0 then
+                                    qty = math.min(qty, math.floor(maxP / unitCost))
+                                end
+                                if qty >= 1 then
+                                    buying[luid] = true
+                                    pending[id] = (pending[id] or 0) + qty
+                                    local wantQty = qty
+                                    task.spawn(function()
+                                        local ok, gotQty, spent = buy(seller, luid, wantQty, unitCost)
+                                        local beforeCount = invCount[id] or 0
+                                        if ok then
+                                            refreshInv()
+                                            local afterCount = invCount[id] or 0
+                                            if afterCount < beforeCount + gotQty then
+                                                ok = false
+                                                log(("SUSPECT %s x%d - buy() reported success but inventory only went %d -> %d, not counting it")
+                                                    :format(id, gotQty, beforeCount, afterCount))
+                                            end
+                                        end
+                                        if ok then
+                                            ST.snipes = ST.snipes + 1
+                                            ST.spent  = ST.spent + spent
+                                            ST.profit = ST.profit + math.max(0, (unitRap * gotQty) - spent)
+                                            pending[id] = (pending[id] or 0) - wantQty + gotQty
+                                            log(("SNIPED %s x%d for %s (RAP %s) from %s"):format(
+                                                id, gotQty, commas(spent), commas(unitRap * gotQty), seller.Name))
+                                            hook({ id = id, cls = cls, price = spent, rap = unitRap * gotQty,
+                                                   amount = gotQty, shiny = sh, rainbow = isRainbow, golden = isGolden,
+                                                   seller = seller.Name, icon = icon })
+                                        else
+                                            pending[id] = math.max(0, (pending[id] or 0) - wantQty)
+                                            log(("miss %s - %s"):format(id, tostring(gotQty)))
+                                        end
+                                        task.wait(0.5)
+                                        buying[luid] = nil
+                                    end)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    ST.boothsSeen = booths
+end
+
+-- ─── server hop ──────────────────────────────────────────────────────────────
+local VISITED_FILE = "DXN_Sniper_Visited.json"
+local function loadVisited()
+    if type(readfile) == "function" and type(isfile) == "function" then
+        if pcall(isfile, VISITED_FILE) and isfile(VISITED_FILE) then
+            local ok, d = pcall(function() return HttpService:JSONDecode(readfile(VISITED_FILE)) end)
+            if ok and type(d) == "table" then return d end
+        end
+    end
+    return {}
+end
+local function saveVisited(lst)
+    if type(writefile) == "function" then
+        pcall(function() writefile(VISITED_FILE, HttpService:JSONEncode(lst)) end)
+    end
+end
+local function isVisited(jobId)
+    for _, id in ipairs(loadVisited()) do if id == jobId then return true end end
+    return false
+end
+local function markVisited(jobId)
+    local lst = loadVisited()
+    for i = #lst, 1, -1 do if lst[i] == jobId then table.remove(lst, i) end end
+    table.insert(lst, 1, jobId)
+    while #lst > 15 do table.remove(lst) end
+    saveVisited(lst)
+end
+
+local function serverHop()
+    if not (_http or game.HttpGetAsync) then return end
+    ST.phase = "hopping"
+    if game.JobId and game.JobId ~= "" then markVisited(game.JobId) end
+    
+    local placeIds = HOP_TYPE == "Pro" and { PLAZA_PRO }
+        or HOP_TYPE == "Both" and { PLAZA_NORMAL, PLAZA_PRO }
+        or { PLAZA_NORMAL }
+    local pool = {}
+    for _, pid in ipairs(placeIds) do
+        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100"):format(pid)
+        local body
+        local ok, r = pcall(_http, { Url = url, Method = "GET" })
+        if ok and type(r) == "table" then body = r.Body or r.body end
+        if not body then pcall(function() body = game:HttpGet(url) end) end
+        if body then
+            local d; pcall(function() d = HttpService:JSONDecode(body) end)
+            for _, srv in ipairs((d and d.data) or {}) do
+                if srv.id and srv.id ~= game.JobId and not isVisited(srv.id)
+                    and (srv.playing or 0) > 0 and (srv.playing or 0) < (srv.maxPlayers or 999) - 1 then
+                    pool[#pool + 1] = { placeId = pid, jobId = srv.id, playing = srv.playing or 0 }
+                end
+            end
+        end
+    end
+    table.sort(pool, function(a, b) return a.playing > b.playing end)
+    for _, pick in ipairs(pool) do
+        markVisited(pick.jobId)
+        local failed = false
+        local conn = Teleport.TeleportInitFailed:Connect(function(player)
+            if player == LP then failed = true end
+        end)
+        local ok = pcall(function() Teleport:TeleportToPlaceInstance(pick.placeId, pick.jobId, LP) end)
+        if not ok then
+            conn:Disconnect()
+            continue
+        end
+        local dl = os.clock() + 8
+        while os.clock() < dl and not failed do task.wait(0.15) end
+        conn:Disconnect()
+        if not failed then
+            return
+        end
+        log(("hop to %s failed (server full/gone), trying next"):format(pick.jobId))
+    end
+    
+    saveVisited({})
+    pcall(function() Teleport:Teleport(placeIds[1], LP) end)
+end
+
+-- ─── run ─────────────────────────────────────────────────────────────────────
+if not inPlaza() then
+    log("Not in the Trading Plaza - teleporting there.")
+    if queueTP then
         local loader = ('_G.DXNHubBoothsSniperSettings = game:GetService("HttpService"):JSONDecode(%q)\nloadstring(game:HttpGet("https://raw.githubusercontent.com/hello12339/dxnhub-crack/refs/heads/main/booth%20sniper%20crack"))()')
             :format(HttpService:JSONEncode(S))
         pcall(queueTP, loader)
