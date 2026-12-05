@@ -1,0 +1,1353 @@
+-- ═══════════════════════════════════════════════════════════════════════════
+--  Gay DNX Hub — PS99 BOOTH SELLER  (Rainbow / Extended Edition)
+--  Supports: HugePet, TitanicPet, GargantuanPet, ExclusivePet, AnyItem, CustomExtras
+--  Reads config from _G.DXNHubBoothSettings (legacy: _G.PlazaBotSettings)
+--
+-- NOTES:
+--   * Shiny pets use shiny-specific RAP (cache key includes sh + tn)
+--   * Enchants / Potions / tiered items are correctly categorized + priced
+--   * Server hop forces a full removeAll + fresh relist with new RAP data - RAP can
+--     move between servers and this guarantees nothing is ever listed below current RAP.
+-- ═══════════════════════════════════════════════════════════════════════════
+task.wait(6)
+local deadline = tick() + 20
+while not (_G.DXNHubBoothSettings or _G.PlazaBotSettings) and tick() < deadline do task.wait(0.1) end
+local S = _G.DXNHubBoothSettings or _G.PlazaBotSettings
+assert(S, "[Gay DNX BoothSeller] settings not found - run the settings script first, then loadstring this")
+-- ── Parse settings ──────────────────────────────────────────────────────────
+local hopSettings = S.ServerHop or {}
+local wbSettings  = S.Webhook   or {}
+local FEE_PCT             = 1
+local RESTOCK_SEC         = 30
+local MAX_AM_PER_LISTING  = 50000
+local HOP_ENABLED = hopSettings.Enabled == true
+local HOP_MINUTES = tonumber(hopSettings.Time) or 5
+local rawType     = (tostring(hopSettings.Type or "Normal"):match("^%s*(.-)%s*$") or "normal"):lower()
+local HOP_TYPE    = "Normal"
+if rawType == "pro" then HOP_TYPE = "Pro" elseif rawType == "both" then HOP_TYPE = "Both" end
+local WEBHOOK_URL = (wbSettings.Enabled and type(wbSettings.WebhookURL) == "string"
+                     and wbSettings.WebhookURL ~= "") and wbSettings.WebhookURL or ""
+local AUTO_CLAIM_MAIL = S.AutoClaimMail ~= false   -- default on
+local PLAZA_NORMAL = 15502339080
+local PLAZA_PRO    = 15588442388
+-- ── Services ────────────────────────────────────────────────────────────────
+local RS      = game:GetService("ReplicatedStorage")
+local WS      = game:GetService("Workspace")
+local VIM     = game:GetService("VirtualInputManager")
+local HTTP    = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local Plr     = Players.LocalPlayer
+local NET         = RS:WaitForChild("Network", 15)
+local RF_Create   = NET.Booths_CreateListing
+local RF_Remove   = NET.Booths_RemoveListing
+local RF_ClaimAny = NET:FindFirstChild("Booths_ClaimAnyBooth")
+-- ── State ───────────────────────────────────────────────────────────────────
+local running             = true
+local rapCache            = {}
+local lastRapFetch        = 0
+local listed              = {}
+local listedInfo          = {}
+local removing            = false
+local relisting           = false
+local pendingRestock      = false
+local cachedBoothListings = {}
+local listedTimestamp     = {}
+local staleTimestamp      = {}
+local invCont             = nil
+local firedSaleUids       = {}
+local broadcastSaleConn   = nil
+-- live stats for the rainbow overlay
+local ST = {
+    phase = "boot",
+    listed = 0,
+    sales = 0,
+    earned = 0,
+    rapEntries = 0,
+    hopIn = HOP_ENABLED and (HOP_MINUTES * 60) or 0,
+}
+getgenv().GayDNXSellerState = ST
+local function log(msg) print("[Gay DNX BoothSeller] " .. tostring(msg)) end
+-- ── Key system ──────────────────────────────────────────────────────────────
+local KEY_URL  = "https://blue-surf-1ab0.kekekkekne.workers.dev"
+local USER_KEY = (S.KeySystem and S.KeySystem.Key) or ""
+-- ── Category map ────────────────────────────────────────────────────────────
+local CATEGORY_MAP     = {}
+local categoryMapBuilt = false
+local PET_CLASSES      = {HugePet=true, TitanicPet=true, GargantuanPet=true, Pet=true}
+local function stripPipePrefix(name)
+    local stripped = name:match("^.-| (.+)$")
+    return stripped or name
+end
+local function buildCategoryMap()
+    if categoryMapBuilt then return end
+    categoryMapBuilt = true
+    local dir = RS:FindFirstChild("__DIRECTORY")
+    if not dir then return end
+    local petsDir = dir:FindFirstChild("Pets")
+    if petsDir then
+        for _, subcat in ipairs(petsDir:GetChildren()) do
+            local n   = subcat.Name
+            local cls = n == "Huge"       and "HugePet"
+                     or n == "Titanic"    and "TitanicPet"
+                     or n == "Gargantuan" and "GargantuanPet"
+                     or "Pet"
+            for _, mod in ipairs(subcat:GetChildren()) do
+                CATEGORY_MAP[stripPipePrefix(mod.Name)] = cls
+            end
+        end
+    end
+    local function walkFolder(folder, topName)
+        for _, child in ipairs(folder:GetChildren()) do
+            if child.ClassName == "ModuleScript" then
+                local cleanName = stripPipePrefix(child.Name)
+                if not CATEGORY_MAP[cleanName] then
+                    CATEGORY_MAP[cleanName] = topName
+                end
+            else
+                walkFolder(child, topName)
+            end
+        end
+    end
+    for _, folder in ipairs(dir:GetChildren()) do
+        if folder.Name == "Pets" then continue end
+        walkFolder(folder, folder.Name)
+    end
+end
+local function getItemCategory(id)
+    if not categoryMapBuilt then buildCategoryMap() end
+    return CATEGORY_MAP[tostring(id)] or "Unknown"
+end
+local function isExclusiveRarity(rarity)
+    if rarity == nil then return false end
+    if rarity == true then return true end
+    if type(rarity) == "string" then return rarity == "Exclusive" end
+    if type(rarity) == "number" then return rarity == 999 end
+    if type(rarity) == "table" then
+        return rarity._id == "Exclusive"
+            or rarity.DisplayName == "Exclusive"
+            or (type(rarity.RarityNumber) == "number" and rarity.RarityNumber == 999)
+    end
+    return false
+end
+local exclusiveCache = {}
+local function isPetExclusive(id)
+    if exclusiveCache[id] ~= nil then return exclusiveCache[id] end
+    local dir     = RS:FindFirstChild("__DIRECTORY")
+    local petsDir = dir and dir:FindFirstChild("Pets")
+    if not petsDir then exclusiveCache[id] = false; return false end
+    for _, subcat in ipairs(petsDir:GetChildren()) do
+        local mod = subcat:FindFirstChild(id)
+        if mod and mod:IsA("ModuleScript") then
+            local ok, data = pcall(require, mod)
+            if ok and type(data) == "table" then
+                local ex = data.exclusive == true or isExclusiveRarity(data.rarity)
+                exclusiveCache[id] = ex
+                return ex
+            end
+        end
+    end
+    exclusiveCache[id] = false
+    return false
+end
+local function getMult(p, f) return (1 + p/100) / (1 - f/100) end
+local function fmtNum(n)
+    n = math.floor(n or 0)
+    local s, neg = tostring(math.abs(n)), n < 0
+    local res, len = "", #s
+    for i = 1, len do
+        if i > 1 and (len - i + 1) % 3 == 0 then res = res .. "," end
+        res = res .. s:sub(i, i)
+    end
+    return (neg and "-" or "") .. res
+end
+local function myBooth()
+    local things = WS:FindFirstChild("__THINGS")
+    if not things then return nil end
+    local booths = things:FindFirstChild("Booths")
+    if not booths then return nil end
+    for _, m in ipairs(booths:GetChildren()) do
+        if m:GetAttribute("Owner") == Plr.UserId then return m end
+    end
+    return nil
+end
+local function tpToBooth()
+    local booth = myBooth()
+    if not booth then return false end
+    local root = booth:FindFirstChild("HumanoidRootPart") or booth:FindFirstChildWhichIsA("BasePart")
+    if not root then return false end
+    local char = Plr.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    hrp.CFrame = root.CFrame * CFrame.new(0, 0, 6)
+    log("Teleported to booth")
+    return true
+end
+local function autoclaim()
+    if myBooth() then return true end
+    if RF_ClaimAny then
+        local ok, res = pcall(function() return RF_ClaimAny:InvokeServer() end)
+        if ok and res then
+            task.wait(1.5)
+            if myBooth() then return true end
+        end
+    end
+    return false
+end
+-- Pull anything sitting in the mailbox into the inventory (gifts, and items sent by the
+-- Gay DNX Hub mailer) so it can be listed on the next restock. "Mailbox: Claim All" takes
+-- everything in one call and returns false when the box is empty; the Request -> ingest
+-- path is a fallback for game versions without Claim All.
+local RF_MailClaimAll = NET:FindFirstChild("Mailbox: Claim All")
+local RF_MailRequest  = NET:FindFirstChild("Mailbox: Request")
+local RF_MailClaim    = NET:FindFirstChild("Mailbox: Claim")
+local RF_Ingest       = NET:FindFirstChild("RD_Ingest")
+local function claimMail()
+    local claimed = false
+    if RF_MailClaimAll then
+        local ok, res = pcall(function() return RF_MailClaimAll:InvokeServer() end)
+        if ok and res then claimed = true end
+    end
+    if RF_MailRequest then
+        local ok, inbox = pcall(function() return RF_MailRequest:InvokeServer() end)
+        if ok and type(inbox) == "table" then
+            local box = inbox.Inbox or inbox.inbox or inbox.Mail or inbox
+            if type(box) == "table" then
+                local uuids = {}
+                for _, m in ipairs(box) do
+                    local id = type(m) == "table" and (m.uuid or m.UUID or m.Uuid or m.id or m.Id)
+                    if id then
+                        uuids[#uuids + 1] = id
+                        if RF_MailClaim then pcall(function() RF_MailClaim:InvokeServer(id) end) end
+                    end
+                end
+                if #uuids > 0 then
+                    if RF_Ingest then pcall(function() RF_Ingest:InvokeServer(uuids) end) end
+                    claimed = true
+                end
+            end
+        end
+    end
+    return claimed
+end
+local function httpPost(url, payload)
+    local body    = HTTP:JSONEncode(payload)
+    local headers = {["Content-Type"] = "application/json"}
+    do local ok, r = pcall(request, {Url=url,Method="POST",Headers=headers,Body=body})
+       if ok and type(r)=="table" and r.StatusCode==200 then return r.Body end end
+    do local ok, r = pcall(http_request, {Url=url,Method="POST",Headers=headers,Body=body})
+       if ok and type(r)=="table" and r.StatusCode==200 then return r.Body end end
+    return nil
+end
+local function httpGet(url)
+    do local ok, r = pcall(request, {Url=url,Method="GET"})
+       if ok and type(r)=="table" and r.StatusCode==200 then return r.Body end end
+    do local ok, r = pcall(http_request, {Url=url,Method="GET"})
+       if ok and type(r)=="table" and r.StatusCode==200 then return r.Body end end
+    do local ok, r = pcall(function() return HTTP:GetAsync(url) end)
+       if ok and type(r)=="string" and #r>2 then return r end end
+    return nil
+end
+local function rapKey(cat, id, pt, sh, tn)
+    return tostring(cat).."|"..tostring(id).."|"..tostring(pt or 0).."|"..(sh and "1" or "0").."|"..tostring(tn or 0)
+end
+local function fetchRAP()
+    if tick() - lastRapFetch < 300 then return true, 0 end   -- matches the restock-loop check
+    local ok, apiData = pcall(function()
+        local resp = request({Url="https://ps99.biggamesapi.io/api/rap", Method="GET"})
+        local body = (type(resp) == "table" and (resp.Body or resp.body)) or resp
+        return HTTP:JSONDecode(body)
+    end)
+    if not ok or type(apiData) ~= "table" or not apiData.data then return false, 0 end
+    rapCache = {}
+    for _, e in ipairs(apiData.data) do
+        local cfg = e.configData
+        if cfg and cfg.id and e.value and e.category then
+            local v = tonumber(e.value) or 0
+            if v > 0 then
+                local exactKey = rapKey(e.category, cfg.id, cfg.pt or 0, cfg.sh == true, cfg.tn or 0)
+                if not rapCache[exactKey] or v < rapCache[exactKey] then
+                    rapCache[exactKey] = v
+                end
+                local anyKey = rapKey("ANY", cfg.id, cfg.pt or 0, cfg.sh == true, cfg.tn or 0)
+                if not rapCache[anyKey] or v < rapCache[anyKey] then
+                    rapCache[anyKey] = v
+                end
+            end
+        end
+    end
+    local rc = 0; for _ in pairs(rapCache) do rc=rc+1 end
+    lastRapFetch = tick()
+    ST.rapEntries = rc
+    return true, rc
+end
+local function getRAP(cat, id, pt, sh, tn)
+    local function tryKeys(c)
+        local v = rapCache[rapKey(c, id, pt, sh, tn)]; if v then return v end
+        if sh then v = rapCache[rapKey(c, id, pt, false, tn)]; if v then return v end end
+        if (tn or 0) > 0 then
+            v = rapCache[rapKey(c, id, pt, sh, 0)]; if v then return v end
+            if sh then v = rapCache[rapKey(c, id, pt, false, 0)]; if v then return v end end
+        end
+        return nil
+    end
+    local val = tryKeys(cat)
+    if val then return val end
+    return tryKeys("ANY")
+end
+local DIR_TO_CLASS = {
+    MiscItems    = "Misc",
+    Enchants     = "Enchant",
+    Enchant      = "Enchant",
+    ToolEnchants = "ToolEnchant",
+    ToolEnchant  = "ToolEnchant",
+    Potions      = "Potion",
+    Potion       = "Potion",
+    XPPotions    = "XPPotion",
+    XPPotion     = "XPPotion",
+    Hoverboards  = "Hoverboard",
+    Hoverboard   = "Hoverboard",
+    Booths       = "Booth",
+    Booth        = "Booth",
+    Eggs         = "Egg",
+    Egg          = "Egg",
+    Charms       = "Charm",
+    Charm        = "Charm",
+    Fruits       = "Fruit",
+    Fruit        = "Fruit",
+    Seeds        = "Seed",
+    Seed         = "Seed",
+    Lootboxes    = "Lootbox",
+    Lootbox      = "Lootbox",
+    Boxes        = "Box",
+    Box          = "Box",
+    Ultimates    = "Ultimate",
+    Ultimate     = "Ultimate",
+    Consumables  = "Consumable",
+    Consumable   = "Consumable",
+    Tools        = "Tool",
+    Tool         = "Tool",
+    CatchItems   = "Catch",
+    EggFarmItems = "EggFarm",
+    WorkerItems  = "Worker",
+    TowerDefenseTowers = "Tower",
+    CropSeeds    = "CropSeed",
+    GardenCrops  = "GardenCrop",
+    CardItems    = "Card",
+    Buffs        = "Buff",
+    Buff         = "Buff",
+    Pets         = "Pet",
+    Pet          = "Pet",
+}
+local CLASS_HAS_TIER = { Enchant=true, ToolEnchant=true, Potion=true, XPPotion=true }
+local inGameRapCache = nil
+local function getInGameRapCache()
+    if inGameRapCache then return inGameRapCache end
+    local ok, RAPCmds = pcall(require, RS.Library.Client.RAPCmds)
+    if not ok or not RAPCmds then return nil end
+    local ok2, ups = pcall(getupvalues, RAPCmds.Get)
+    if not ok2 or not ups then return nil end
+    for _, v in pairs(ups) do
+        if type(v) == "table" then
+            local count = 0
+            for _ in pairs(v) do count = count + 1 end
+            if count > 1000 then
+                inGameRapCache = v
+                break
+            end
+        end
+    end
+    return inGameRapCache
+end
+local function getInGameRAP(id, dirFolder, tn)
+    local cache = getInGameRapCache()
+    if not cache then return nil end
+    local ok, ItemCacheKey = pcall(require, RS.Library.Util.ItemCacheKey)
+    if not ok or not ItemCacheKey then return nil end
+    local className = DIR_TO_CLASS[dirFolder]
+    if not className then return nil end
+    local stackKey
+    if CLASS_HAS_TIER[className] then
+        local tier = tonumber(tn) or 1
+        stackKey = '{"id":"' .. id .. '","tn":' .. tier .. '}'
+    else
+        stackKey = '{"id":"' .. id .. '"}'
+    end
+    local cacheKey = ItemCacheKey.key(className, stackKey)
+    local v = cache[cacheKey]
+    return v and tonumber(v) or nil
+end
+local moduleCache = {}
+local maxAmCache  = {}
+local function isExclusiveEgg(id)
+    local data = moduleCache[id]
+    if not data then
+        local dir = RS:FindFirstChild("__DIRECTORY")
+        local eggsDir = dir and dir:FindFirstChild("Eggs")
+        if eggsDir then
+            local mod = eggsDir:FindFirstChild(id, true)
+            if mod and mod:IsA("ModuleScript") then
+                local ok, res = pcall(require, mod)
+                if ok and type(res)=="table" then data=res; moduleCache[id]=data end
+            end
+        end
+    end
+    if not data then return false end
+    return data.exclusive == true or isExclusiveRarity(data.rarity)
+end
+local function resolveConfig(id, category, pt, sh, tn)
+    local extras = S.Extras or {}
+    local custom = S.CustomExtras or {}
+    local items  = S.Items or {}
+    local tier = PET_CLASSES[category] and pt or (tn or 0)
+    local function matchesCfg(cfg)
+        if not cfg then return false end
+        if cfg.Enabled == false then return false end
+        if cfg.Tier  ~= nil and cfg.Tier  ~= tier then return false end
+        if cfg.Shiny ~= nil and cfg.Shiny ~= sh   then return false end
+        for _, v in ipairs(cfg.BlackList or {}) do
+            if tostring(v) == id then return false end
+        end
+        return true
+    end
+    for _, entry in ipairs(items) do
+        if tostring(entry.Item or "") == id then
+            if entry.Category ~= nil and entry.Category ~= category then continue end
+            if matchesCfg(entry) then return entry end
+        end
+    end
+    if PET_CLASSES[category] and isPetExclusive(id) then
+        local cfg = extras["ExclusivePet"] and extras["ExclusivePet"][1]
+        if matchesCfg(cfg) then return cfg end
+    end
+    if (category == "Eggs" or category == "Egg") and isExclusiveEgg(id) then
+        local cfg = extras["ExclusiveEgg"] and extras["ExclusiveEgg"][1]
+        if matchesCfg(cfg) then return cfg end
+    end
+    if extras[category] then
+        local cfg = extras[category][1]
+        if matchesCfg(cfg) then return cfg end
+    end
+    if custom[category] then
+        local cfg = custom[category][1]
+        if matchesCfg(cfg) then return cfg end
+    end
+    local anyCfg = extras["AnyItem"] and extras["AnyItem"][1]
+    if anyCfg and anyCfg.Enabled == true and matchesCfg(anyCfg) then return anyCfg end
+    return nil
+end
+local TYPE_TO_CATEGORY = {
+    Enchant     = "Enchants",
+    ToolEnchant = "ToolEnchants",
+    Potion      = "Potions",
+    XPPotion    = "XPPotions",
+    Hoverboard  = "Hoverboards",
+    Egg         = "Eggs",
+    Booth       = "Booths",
+    Charm       = "Charms",
+    Misc        = "MiscItems",
+    Card        = "CardItems",
+    Consumable  = "Consumables",
+    Ultimate    = "Ultimates",
+    Fruit       = "Fruits",
+    Seed        = "Seeds",
+    Tool        = "Tools",
+    Lootbox     = "Lootboxes",
+    Box         = "Boxes",
+    Buff        = "Buffs",
+    Catch       = "CatchItems",
+    EggFarm     = "EggFarmItems",
+    Worker      = "WorkerItems",
+    Tower       = "TowerDefenseTowers",
+    CropSeed    = "CropSeeds",
+    GardenCrop  = "GardenCrops",
+    Currency    = "Currency",
+    Bumper      = "Bumpers",
+}
+local function getItemsToSell(cont)
+    local store = cont._store
+    local byType = store and store._byType
+    local byUID  = store and store._byUID
+    if not byUID then error("_byUID nil") end
+    local out = {}
+    local uidTypeMap = {}
+    if byType then
+        for typeName, bucket in pairs(byType) do
+            if type(bucket) == "table" and type(bucket._byUID) == "table" then
+                for uid_key in pairs(bucket._byUID) do
+                    uidTypeMap[tostring(uid_key)] = typeName
+                end
+            end
+        end
+    end
+    for uid_key, item in pairs(byUID) do
+        if type(item) ~= "table" then continue end
+        if type(item._data) == "table" and (item._data._lk or item._data._eq) then continue end
+        local uid = tostring(item._uid or uid_key)
+        local sk  = tostring(item._stackKey or "{}")
+        local ok, d = pcall(HTTP.JSONDecode, HTTP, sk)
+        if not ok or not d or not d.id then continue end
+        local id  = tostring(d.id)
+        local pt  = tonumber(d.pt) or 0
+        local sh  = d.sh == true
+        local tn  = tonumber(d.tn)
+        local typeName = uidTypeMap[uid]
+        local category
+        if typeName == "Pet" then
+            category = getItemCategory(id)
+        elseif typeName and TYPE_TO_CATEGORY[typeName] then
+            category = TYPE_TO_CATEGORY[typeName]
+        else
+            category = getItemCategory(id)
+        end
+        local cfg = resolveConfig(id, category, pt, sh, tn)
+        if not cfg then continue end
+        local fixedPrice = cfg.Price and tonumber(cfg.Price)
+        local rap = getRAP(typeName, id, pt, sh, tn)
+        local inGameRAP = getInGameRAP(id, category, tn)
+        if inGameRAP and inGameRAP > 0 then
+            if not rap or rap <= 0 or inGameRAP > rap then
+                rap = inGameRAP
+            end
+        end
+        if (not rap or rap <= 0) and not fixedPrice then continue end
+        local price
+        if fixedPrice then
+            price = math.floor(fixedPrice)
+        else
+            local pct = tonumber(cfg.PercentageProfit) or 0
+            price = math.floor(rap * getMult(pct, FEE_PCT))
+        end
+        if price <= 0 then continue end
+        local rapForSort = rap or 0
+        local am = (type(item._data) == "table" and tonumber(item._data._am)) or 1
+        table.insert(out, {uid=uid, id=id, pt=pt, sh=sh, tn=tn, rap=rapForSort, price=price, category=category, am=am})
+    end
+    local groupedByCategory = {}
+    local categoryKeys = {}
+    for _, v in ipairs(out) do
+        local cat = v.category or "Unknown"
+        if not groupedByCategory[cat] then
+            groupedByCategory[cat] = {}
+            table.insert(categoryKeys, cat)
+        end
+        table.insert(groupedByCategory[cat], v)
+    end
+    for i = #categoryKeys, 2, -1 do
+        local j = math.random(i)
+        categoryKeys[i], categoryKeys[j] = categoryKeys[j], categoryKeys[i]
+    end
+    for _, cat in ipairs(categoryKeys) do
+        local arr = groupedByCategory[cat]
+        for i = #arr, 2, -1 do
+            local j = math.random(i)
+            arr[i], arr[j] = arr[j], arr[i]
+        end
+    end
+    local mixed = {}
+    local index = 1
+    local keepGoing = true
+    while keepGoing do
+        keepGoing = false
+        for _, cat in ipairs(categoryKeys) do
+            if groupedByCategory[cat][index] then
+                table.insert(mixed, groupedByCategory[cat][index])
+                keepGoing = true
+            end
+        end
+        index = index + 1
+    end
+    return mixed
+end
+local webhookQueue   = {}
+local webhookRunning = false
+local function flushWebhookQueue()
+    if webhookRunning then return end
+    webhookRunning = true
+    task.spawn(function()
+        while #webhookQueue > 0 do
+            local fn = table.remove(webhookQueue, 1); fn(); task.wait(1.5)
+        end
+        webhookRunning = false
+    end)
+end
+local function queueWebhook(fn) table.insert(webhookQueue, fn); flushWebhookQueue() end
+local _diamondRef = nil
+local _currencyCmds = nil
+local function getDiamonds()
+    -- PS99 keeps currency in the replicated Save data, not in leaderstats
+    if _currencyCmds == nil then
+        local ok, m = pcall(require, RS.Library.Client.CurrencyCmds)
+        _currencyCmds = (ok and m) or false
+    end
+    if _currencyCmds and _currencyCmds.Get then
+        local ok, v = pcall(_currencyCmds.Get, "Diamonds")
+        if ok and type(v) == "number" then return v end
+    end
+    -- legacy fallback: a leaderstat-style value
+    if _diamondRef then
+        local ok, v = pcall(function() return _diamondRef.Value end)
+        if ok and type(v)=="number" then return v end
+        _diamondRef = nil
+    end
+    for _, folder in ipairs(Plr:GetChildren()) do
+        if folder.Name=="leaderstats" or folder.Name=="Values" or folder.Name=="Data" or folder.Name=="PlayerData" then
+            for _, v in ipairs(folder:GetChildren()) do
+                local n = v.Name:lower()
+                if (n:find("diamond") or n:find("currency") or n:find("gems") or n:find("token"))
+                   and (v:IsA("NumberValue") or v:IsA("IntValue")) then
+                    _diamondRef = v; return v.Value
+                end
+            end
+        end
+    end
+    return nil
+end
+local PT_THUMB_KEY     = {[0]="thumbnail",[1]="goldenThumbnail",[2]="rainbowThumbnail",[9]="darkMatterThumbnail"}
+local THUMB_FALLBACKS  = {"thumbnail","image","Icon","icon","img"}
+local function fetchItemThumbnail(id, pt, category)
+    local data = moduleCache[id]
+    if not data then
+        local dir = RS:FindFirstChild("__DIRECTORY")
+        if not dir then return nil end
+        local roots = {}
+        if PET_CLASSES[category] then
+            local pd = dir:FindFirstChild("Pets")
+            if pd then for _, s in ipairs(pd:GetChildren()) do table.insert(roots, s) end end
+        else
+            local fd = dir:FindFirstChild(category)
+            if fd then
+                for _, cat in ipairs(fd:GetChildren()) do table.insert(roots, cat) end
+                table.insert(roots, fd)
+            end
+        end
+        local recursive = not PET_CLASSES[category]
+        for _, root in ipairs(roots) do
+            local mod = root:FindFirstChild(id, recursive)
+            if mod and mod:IsA("ModuleScript") then
+                local ok, res = pcall(require, mod)
+                if ok and type(res)=="table" then data=res; moduleCache[id]=data; break end
+            end
+        end
+    end
+    if not data then return nil end
+    local key = PT_THUMB_KEY[pt or 0] or "thumbnail"
+    local assetStr = data[key]
+    if not assetStr then
+        for _, f in ipairs(THUMB_FALLBACKS) do if data[f] then assetStr=data[f]; break end end
+    end
+    if not assetStr then return nil end
+    local assetId = tostring(assetStr):match("(%d+)")
+    if not assetId then return nil end
+    local function tryApi(domain)
+        local api = "https://" .. domain .. "/v1/assets?assetIds="..assetId.."&size=420x420&format=Png&isCircular=false"
+        local ok2, body = pcall(function()
+            if game.HttpGet then return game:HttpGet(api) end
+            local req = (rawget(_G, "syn") and _G.syn.request)
+                or (rawget(_G, "http") and _G.http.request)
+                or rawget(_G, "http_request") or rawget(_G, "request") or rawget(_G, "httprequest")
+            if req then
+                local r = req({Url = api, Method = "GET"})
+                if type(r) == "table" and r.StatusCode == 200 then return r.Body end
+            end
+            return nil
+        end)
+        if ok2 and type(body) == "string" and body ~= "" then
+            local ok3, dd = pcall(function() return HTTP:JSONDecode(body) end)
+            if ok3 and dd and type(dd.data) == "table" and dd.data[1] then
+                local u = dd.data[1].imageUrl
+                if type(u) == "string" and u ~= "" then return u end
+            end
+        end
+        return nil
+    end
+    local finalUrl = tryApi("thumbnails.roblox.com")
+    if not finalUrl then
+        finalUrl = tryApi("thumbnails.roproxy.com")
+    end
+    if finalUrl then
+        return finalUrl
+    end
+    return "https://ps99.biggamesapi.io/image/" .. assetId
+end
+local SINGLE_CATEGORIES = {HugePet=true, TitanicPet=true, GargantuanPet=true}
+local function getListingCap(id, category)
+    if maxAmCache[id] then return maxAmCache[id] end
+    if SINGLE_CATEGORIES[category] then
+        maxAmCache[id] = 1; return 1
+    end
+    if (category == "Eggs" or category == "Egg") and isExclusiveEgg(id) then
+        maxAmCache[id] = 1; return 1
+    end
+    return MAX_AM_PER_LISTING
+end
+local PT_LABEL = {[0]="",[1]="Golden",[2]="Rainbow",[9]="Dark Matter"}
+local function getVariantLabel(pt, sh)
+    local base = PT_LABEL[pt or 0] or ""
+    if sh then return base=="" and "Shiny" or ("Shiny "..base) end
+    return base
+end
+local function sendSaleWebhook(id, price, rap, pt, sh, saleTs, category, am)
+    log("[WH] Sale webhook - "..tostring(id).." category="..tostring(category))
+    if WEBHOOK_URL == "" then return end
+    local received  = math.floor(price)
+    local qty       = math.max(am or 1, 1)
+    local totalRap  = (rap or 0) * qty
+    local profit    = received - totalRap
+    local profitPct = (totalRap > 0) and math.floor(profit / totalRap * 100) or 0
+    local diamonds  = getDiamonds()
+    local okT, thumbResult = pcall(fetchItemThumbnail, id, pt or 0, category or "Unknown")
+    local thumb     = okT and thumbResult or nil
+    local variant   = getVariantLabel(pt, sh)
+    local display   = variant~="" and (variant.." "..tostring(id)) or tostring(id)
+    local itemBlock = "`"..display.." (x"..(am or 1)..")`"
+    local saleInfo  = "**Item:** "..itemBlock
+                   .. "\n**Received:** `"..fmtNum(received).."`"
+                   .. "\n**RAP:** `"..fmtNum(totalRap).."`"
+                   .. "\n**Profit:** `"..fmtNum(profit).." ("..profitPct.."%)`"
+    local userLine  = "**In Account:** ||`"..Plr.Name.."`||"
+    if diamonds then
+        userLine = userLine.."\n**Diamonds Left:** `"..fmtNum(diamonds).."`"
+    end
+    local embedData = {
+        title     = "🌈 You have sold an item in Trading Plaza!",
+        color     = 0xFF00FF,
+        fields    = {
+            {name="Sold Item Info:", value=saleInfo, inline=false},
+            {name="User Info:",      value=userLine, inline=false},
+        },
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ", saleTs or os.time()),
+        footer    = {text="Gay DNX Hub — Booth Seller 🌈"},
+    }
+    if thumb then embedData.thumbnail = {url=thumb} end
+    local ok, payload = pcall(HTTP.JSONEncode, HTTP, {
+        username = "gay dxn hub seller",
+        embeds   = {embedData},
+    })
+    if not ok then log("[WH] encode failed"); return end
+    local headers = {["Content-Type"]="application/json"}
+    local sent = false
+    do local s,r = pcall(request,{Url=WEBHOOK_URL,Method="POST",Headers=headers,Body=payload})
+       if s and type(r)=="table" and r.StatusCode and r.StatusCode>=200 and r.StatusCode<300 then sent=true end end
+    if not sent then
+        local s,r = pcall(http_request,{Url=WEBHOOK_URL,Method="POST",Headers=headers,Body=payload})
+        if s and type(r)=="table" and r.StatusCode and r.StatusCode>=200 and r.StatusCode<300 then sent=true end
+    end
+    log(sent and ("[WH] OK "..tostring(id)) or "[WH] DELIVERY FAILED")
+end
+local function removeAll()
+    ST.phase = "clearing"
+    removing=true; cachedBoothListings={}; listedTimestamp={}; staleTimestamp={}
+    local removed={}
+    for trackKey in pairs(listed) do
+        local li=listedInfo[trackKey]
+        local realUid=(li and li.uid) or trackKey:match("^(.-)#%d+$") or trackKey
+        if not removed[realUid] then
+            pcall(function() RF_Remove:InvokeServer(realUid) end)
+            removed[realUid]=true; task.wait(0.1)
+        end
+    end
+    pcall(function()
+        local req = NET:FindFirstChild("Booths_RequestData")
+        if req then
+            local data = req:InvokeServer(Plr.UserId)
+            local listings = type(data) == "table" and (data.Listings or data.listings or data) or {}
+            for uid, info in pairs(listings) do
+                if type(info) == "table" and not removed[uid] then
+                    RF_Remove:InvokeServer(uid)
+                    removed[uid]=true; task.wait(0.1)
+                end
+            end
+        end
+    end)
+    listed={}; listedInfo={}; removing=false
+    ST.listed = 0
+end
+local processSold
+local function listAll(cont)
+    ST.phase = "listing"
+    relisting=true; pendingRestock=false
+    local out = getItemsToSell(cont)
+    local queue = {}
+    for _, h in ipairs(out) do table.insert(queue, h) end
+    local chunkIdx = {}
+    local n, fails = 0, 0
+    local qi = 1
+    while qi <= #queue do
+        if not running then break end
+        if n >= 25 then break end
+        local h = queue[qi]; qi = qi + 1
+        local cap   = getListingCap(h.id, h.category)
+        local tryAm = math.min(h.am, cap)
+        chunkIdx[h.uid] = (chunkIdx[h.uid] or 0) + 1
+        local idx      = chunkIdx[h.uid]
+        local trackKey = idx == 1 and h.uid or (h.uid.."#"..idx)
+        if listed[trackKey] then continue end
+        local ok, res, listedAm = false, false, tryAm
+        ok, res = pcall(function() return RF_Create:InvokeServer(h.uid, h.price, listedAm) end)
+        if not (ok and res==true) then
+            task.wait(1.5)
+            ok, res = pcall(function() return RF_Create:InvokeServer(h.uid, h.price, listedAm) end)
+        end
+        if ok and res==true then
+            listed[trackKey]=true
+            listedInfo[trackKey]={uid=h.uid, id=h.id, pt=h.pt, sh=h.sh, tn=h.tn, price=h.price, rap=h.rap, category=h.category, am=listedAm}
+            cachedBoothListings[trackKey]=true; listedTimestamp[trackKey]=tick(); staleTimestamp[trackKey]=nil
+            n=n+1
+            ST.listed = n
+            local remaining = h.am - listedAm
+            if remaining > 0 then
+                table.insert(queue, {uid=h.uid, id=h.id, pt=h.pt, sh=h.sh, tn=h.tn, rap=h.rap, price=h.price, category=h.category, am=remaining})
+            end
+        else
+            fails=fails+1
+        end
+        task.wait(1.5)
+    end
+    relisting=false
+    ST.phase = "idle"
+    ST.listed = 0
+    for _ in pairs(listed) do ST.listed = ST.listed + 1 end
+    if pendingRestock and running and not removing then
+        pendingRestock=false
+        task.spawn(function() task.wait(0.5); if running and not removing then listAll(cont) end end)
+    end
+    return n, #out, fails
+end
+processSold = function(soldUIDs, cont)
+    for _, uid in ipairs(soldUIDs) do
+        if listedInfo[uid] then
+            listedInfo[uid]=nil; listed[uid]=nil; listedTimestamp[uid]=nil
+            staleTimestamp[uid]=nil; cachedBoothListings[uid]=nil
+        else
+            for tk, li in pairs(listedInfo) do
+                if type(li)=="table" and li.uid == uid then
+                    listedInfo[tk]=nil; listed[tk]=nil; listedTimestamp[tk]=nil
+                    staleTimestamp[tk]=nil; cachedBoothListings[tk]=nil; break
+                end
+            end
+        end
+    end
+    ST.listed = 0
+    for _ in pairs(listed) do ST.listed = ST.listed + 1 end
+    if #soldUIDs>0 and not relisting and not removing then
+        relisting=true
+        task.spawn(function()
+            if not running or removing then relisting=false; return end
+            task.wait(1); listAll(cont); relisting=false
+        end)
+    end
+end
+local function dismissRestorePrompt()
+    local wipeEvent = NET:FindFirstChild("Booths_WipeSavedListings")
+    if wipeEvent then
+        pcall(function() wipeEvent:FireServer() end)
+        log("Sent WipeSavedListings to decline auto-restore")
+    end
+    local Q = "restore your booth listings"
+    local deadline2 = tick() + 12
+    while tick() < deadline2 do
+        local pg = Plr:FindFirstChildOfClass("PlayerGui")
+        local CG = game:GetService("CoreGui")
+        local anchor = nil
+        for _, root in ipairs({pg, CG}) do
+            if not root then continue end
+            for _, lbl in ipairs(root:GetDescendants()) do
+                if lbl:IsA("TextLabel") and string.find(tostring(lbl.Text):lower(), Q, 1, true) then
+                    anchor = lbl; break
+                end
+            end
+            if anchor then break end
+        end
+        if anchor then
+            local dialogFrame = anchor.Parent
+            local STOP_CLASSES = {ScreenGui=true, PlayerGui=true, LayerCollector=true, CoreGui=true}
+            while dialogFrame then
+                local parent = dialogFrame.Parent
+                if not parent or STOP_CLASSES[parent.ClassName] then break end
+                if parent:IsA("Frame") or parent:IsA("CanvasGroup") or parent:IsA("ScrollingFrame") then
+                    dialogFrame = parent
+                else
+                    break
+                end
+            end
+            pcall(function() dialogFrame.Visible = false end)
+            log("Dismissed restore prompt")
+            task.wait(0.3)
+            local stillUp = false
+            if pg then
+                for _, obj in ipairs(pg:GetDescendants()) do
+                    if obj:IsA("TextLabel") and obj.Visible and string.find(tostring(obj.Text):lower(), Q, 1, true) then
+                        stillUp = true; break
+                    end
+                end
+            end
+            if not stillUp then return end
+            pcall(function() dialogFrame:Destroy() end)
+            log("Destroyed restore prompt frame")
+            return
+        end
+        task.wait(0.5)
+    end
+end
+local function connectAddHistoryListener()
+    local histEv = NET:FindFirstChild("Booths: Add History") or NET:WaitForChild("Booths: Add History", 15)
+    if not histEv then log("Booths: Add History not found"); return end
+    log("Booths: Add History connected")
+    histEv.OnClientEvent:Connect(function(data)
+        if not running then return end
+        if type(data)~="table" then return end
+        local given    = data.Given or data.given
+        local received = data.Received or data.received
+        if not given or not received then return end
+        local currencyTable = nil
+        if type(received.Currency) == "table" then currencyTable = received.Currency
+        elseif type(received.currency) == "table" then currencyTable = received.currency
+        elseif type(received) == "table" then
+            for k, v in pairs(received) do
+                if type(k) == "string" and k:lower() == "currency" and type(v) == "table" then
+                    currencyTable = v; break
+                end
+            end
+        end
+        if not currencyTable then return end
+        local saleTs = type(data.Timestamp)=="number" and data.Timestamp or os.time()
+        if saleTs > 4102444800 then saleTs = math.floor(saleTs/1000) end
+        if (os.time()-saleTs) > 60 then return end
+        local sales = {}
+        for _, itemTable in pairs(given) do
+            if type(itemTable) ~= "table" then continue end
+            for u, info in pairs(itemTable) do
+                if type(info) ~= "table" then continue end
+                local foundUid = tostring(u)
+                if firedSaleUids[foundUid] then continue end
+                -- keep this set from growing unbounded over a long session; sale events
+                -- older than 60s are ignored anyway (see the saleTs guard above)
+                firedSaleUids._n = (firedSaleUids._n or 0) + 1
+                if firedSaleUids._n > 4000 then firedSaleUids = { _n = 0 } end
+                local itemId = info.id
+                if not itemId and type(info._stackKey) == "string" then
+                    local ok, sk = pcall(HTTP.JSONDecode, HTTP, info._stackKey)
+                    if ok and type(sk) == "table" then itemId = sk.id end
+                end
+                if not itemId then continue end
+                firedSaleUids[foundUid] = true
+                table.insert(sales, {
+                    id  = tostring(itemId),
+                    pt  = tonumber(info.pt or info.Pt or 0) or 0,
+                    sh  = info.sh == true,
+                    tn  = tonumber(info.tn or info.Tn or 0) or 0,
+                    am  = tonumber(info.am or info._am or (type(info._data)=="table" and info._data._am) or 1) or 1,
+                    uid = foundUid,
+                })
+            end
+        end
+        if #sales == 0 then
+            log("sale event no new items extracted from given")
+            return
+        end
+        local totalReceived = 0
+        for _, c in pairs(currencyTable) do
+            if type(c)=="table" and type(c._am)=="number" and c._am>totalReceived then totalReceived=c._am end
+        end
+        local perItem = #sales > 1 and math.floor(totalReceived / #sales) or totalReceived
+        for _, sale in ipairs(sales) do
+            local cat = getItemCategory(sale.id)
+            local rap = getRAP(cat, sale.id, sale.pt, sale.sh, sale.tn) or 0
+            log("SALE "..sale.id.." uid="..sale.uid)
+            ST.sales = ST.sales + 1
+            ST.earned = ST.earned + perItem
+            for tk, li in pairs(listedInfo) do
+                if type(li)=="table" and li.id == sale.id then
+                    listedInfo[tk]=nil; listed[tk]=nil; listedTimestamp[tk]=nil
+                    staleTimestamp[tk]=nil; cachedBoothListings[tk]=nil
+                    break
+                end
+            end
+            if listedInfo[sale.uid] then
+                listedInfo[sale.uid]=nil; listed[sale.uid]=nil; listedTimestamp[sale.uid]=nil
+                staleTimestamp[sale.uid]=nil; cachedBoothListings[sale.uid]=nil
+            end
+            local s = sale
+            queueWebhook(function() sendSaleWebhook(s.id, perItem, rap, s.pt, s.sh, saleTs, cat, s.am) end)
+        end
+        ST.listed = 0
+        for _ in pairs(listed) do ST.listed = ST.listed + 1 end
+        if removing then return end
+        if relisting then pendingRestock=true
+        else
+            relisting=true
+            task.spawn(function()
+                task.wait(1); if running and not removing then listAll(invCont) end; relisting=false
+            end)
+        end
+    end)
+end
+local function startSaleListener()
+    if broadcastSaleConn then broadcastSaleConn:Disconnect() end
+    local bb = NET:FindFirstChild("Booths_Broadcast")
+    if not bb then return end
+    broadcastSaleConn = bb.OnClientEvent:Connect(function(a, b)
+        if not running then return end
+        local bd = (type(a)=="table" and a.PlayerID~=nil) and a or (type(b)=="table" and b.PlayerID~=nil) and b or nil
+        if not bd or tostring(bd.PlayerID)~=tostring(Plr.UserId) then return end
+        local cur = type(bd.Listings)=="table" and bd.Listings or {}
+        local fresh = {}; for uid in pairs(cur) do fresh[tostring(uid)]=true end
+        for uid_raw, ld in pairs(cur) do
+            local uid = tostring(uid_raw)
+            if not listedInfo[uid] then
+                local price,id,pt,invUid = 0,nil,0,uid
+                if type(ld)=="table" then
+                    price = tonumber(ld.Price or ld.price or ld.Amount or ld.amount or ld.DiamondCost) or 0
+                    local idata = type(ld.ItemData)=="table" and type(ld.ItemData.data)=="table" and ld.ItemData.data or nil
+                    id  = (idata and idata.id) or ld.ItemId or ld.itemId or ld.Id or ld.id
+                    pt  = tonumber((idata and idata.pt) or ld.pt or ld.Pt or ld.PetType) or 0
+                    if type(ld.ItemData)=="table" and ld.ItemData.uid then
+                        invUid = tostring(ld.ItemData.uid)
+                    end
+                end
+                if id and price>0 then
+                    local cat = getItemCategory(tostring(id))
+                    local tn = 0
+                    if type(ld.ItemData)=="table" and type(ld.ItemData.data)=="table" then
+                        tn = tonumber(ld.ItemData.data.tn) or 0
+                    end
+                    local sh = false
+                    if type(ld.ItemData)=="table" and type(ld.ItemData.data)=="table" then
+                        sh = ld.ItemData.data.sh == true
+                    end
+                    local rap = getRAP(cat, id, pt, sh, tn) or 0
+                    listedInfo[uid]={uid=invUid, id=id, pt=pt, sh=sh, price=price, rap=rap, category=cat}
+                    cachedBoothListings[uid]=true; listedTimestamp[uid]=tick()-10; listed[uid]=true
+                end
+            end
+        end
+        if removing then return end
+        local now=tick()
+        for uid in pairs(listedInfo) do
+            local age=now-(listedTimestamp[uid] or 0)
+            if age<15 then continue end
+            local li=listedInfo[uid]
+            local realU=(type(li)=="table" and li.uid) or uid:match("^(.-)#%d+$") or uid
+            if fresh[realU] then cachedBoothListings[uid]=true; staleTimestamp[uid]=nil
+            else
+                cachedBoothListings[uid]=nil
+                if not staleTimestamp[uid] then staleTimestamp[uid]=now end
+            end
+        end
+    end)
+end
+local function saleMonitorFallback()
+    while running do
+        task.wait(2)
+        if removing or relisting then continue end
+        local now=tick()
+        for uid in pairs(listedInfo) do
+            if not running then break end
+            if cachedBoothListings[uid] then staleTimestamp[uid]=nil; continue end
+            local age=now-(listedTimestamp[uid] or 0)
+            if age<3 then continue end
+            if not staleTimestamp[uid] then staleTimestamp[uid]=now; continue end
+            if (now-staleTimestamp[uid])<6 then continue end
+            log("[FB] uid="..uid.." absent 6s clearing state")
+            listedInfo[uid]=nil; listed[uid]=nil; listedTimestamp[uid]=nil
+            staleTimestamp[uid]=nil; cachedBoothListings[uid]=nil
+        end
+        ST.listed = 0
+        for _ in pairs(listed) do ST.listed = ST.listed + 1 end
+    end
+end
+local visitedServers = {}
+local function serverHop()
+    ST.phase = "hopping"
+    local TS=game:GetService("TeleportService")
+    local placeIds = HOP_TYPE=="Pro" and {PLAZA_PRO}
+                  or HOP_TYPE=="Both" and {PLAZA_NORMAL,PLAZA_PRO}
+                  or {PLAZA_NORMAL}
+    running=false; removeAll()
+    local pool={}
+    for _, placeId in ipairs(placeIds) do
+        local body=httpGet(string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100",placeId))
+        if body then
+            local ok,data=pcall(HTTP.JSONDecode,HTTP,body)
+            if ok and data and type(data.data)=="table" then
+                for _,srv in ipairs(data.data) do
+                    local p=srv.playing or 0; local mx=srv.maxPlayers or 999
+                    if srv.id and srv.id~=game.JobId and p>0 and p<=mx-2 then
+                        table.insert(pool,{placeId=placeId,jobId=srv.id,playing=p})
+                    end
+                end
+            end
+        end
+    end
+    table.sort(pool,function(a,b) return a.playing>b.playing end)
+    local fresh={}
+    for _,srv in ipairs(pool) do if not visitedServers[srv.jobId] then table.insert(fresh,srv) end end
+    if #fresh==0 and #pool>0 then visitedServers={}; fresh=pool end
+    log(string.format("Pool: %d total  %d fresh",#pool,#fresh))
+    if #fresh>0 then
+        local cur=game.JobId; local teleported=false
+        for _,pick in ipairs(fresh) do
+            visitedServers[pick.jobId]=true
+            local ok2=pcall(function() TS:TeleportToPlaceInstance(pick.placeId,pick.jobId,Plr) end)
+            if not ok2 then task.wait(1); continue end
+            local confirmed=false
+            for _=1,12 do task.wait(1); if game.JobId~=cur then confirmed=true; break end end
+            if confirmed then teleported=true; break end
+        end
+        if not teleported then pcall(function() TS:Teleport(placeIds[1],Plr) end) end
+    else
+        pcall(function() TS:Teleport(placeIds[1],Plr) end)
+    end
+end
+
+-- ─── rainbow overlay ─────────────────────────────────────────────────────────
+task.spawn(function()
+    local gui = Plr:WaitForChild("PlayerGui")
+    local old = gui:FindFirstChild("GayDNXSellerUI") or gui:FindFirstChild("DXNSellerUI")
+    if old then old:Destroy() end
+
+    local BG   = Color3.fromRGB(12, 10, 18)
+    local CARD = Color3.fromRGB(22, 18, 32)
+    local TXT  = Color3.fromRGB(245, 240, 255)
+    local DIM  = Color3.fromRGB(180, 160, 210)
+
+    local function mk(cls, props, parent)
+        local i = Instance.new(cls)
+        for k, v in pairs(props or {}) do i[k] = v end
+        if parent then i.Parent = parent end
+        return i
+    end
+    local function corner(p, r) mk("UICorner", { CornerRadius = UDim.new(0, r or 10) }, p) end
+    local function stroke(p, c, t)
+        return mk("UIStroke", {
+            Color = c or Color3.fromRGB(48, 32, 72),
+            Transparency = t or 0.15,
+            Thickness = 1.5,
+        }, p)
+    end
+
+    local sg = mk("ScreenGui", {
+        Name = "GayDNXSellerUI",
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true,
+        DisplayOrder = 2147483000,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }, gui)
+
+    local panel = mk("Frame", {
+        Size = UDim2.new(0, 300, 0, 268),
+        Position = UDim2.new(0, 18, 0.5, -134),
+        BackgroundColor3 = BG,
+        BackgroundTransparency = 0.08,
+        BorderSizePixel = 0,
+    }, sg)
+    corner(panel, 14)
+    local panelStroke = stroke(panel, Color3.fromHSV(0, 0.9, 1), 0.1)
+
+    local title = mk("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 30),
+        Position = UDim2.new(0, 14, 0, 12),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBlack,
+        Text = "GAY DNX  ·  BOOTH SELLER",
+        TextSize = 15,
+        TextColor3 = Color3.fromHSV(0, 0.9, 1),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, panel)
+
+    local sub = mk("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 16),
+        Position = UDim2.new(0, 14, 0, 40),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamMedium,
+        Text = "starting...",
+        TextSize = 11,
+        TextColor3 = Color3.fromHSV(0.08, 0.7, 1),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, panel)
+
+    local grid = mk("Frame", {
+        Size = UDim2.new(1, -20, 0, 150),
+        Position = UDim2.new(0, 10, 0, 66),
+        BackgroundTransparency = 1,
+    }, panel)
+    mk("UIGridLayout", {
+        CellSize = UDim2.new(0.5, -6, 0, 52),
+        CellPadding = UDim2.new(0, 8, 0, 8),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, grid)
+
+    local cells = {}
+    local cellStrokes = {}
+    for i, name in ipairs({ "Listed", "Sales", "Earned", "RAP Cache" }) do
+        local c = mk("Frame", { BackgroundColor3 = CARD, LayoutOrder = i }, grid)
+        corner(c, 8)
+        local cs = stroke(c, Color3.fromRGB(48, 32, 72), 0.35)
+        cellStrokes[#cellStrokes + 1] = cs
+        mk("TextLabel", {
+            Size = UDim2.new(1, -16, 0, 12),
+            Position = UDim2.new(0, 10, 0, 8),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.GothamMedium,
+            Text = name:upper(),
+            TextSize = 9,
+            TextColor3 = DIM,
+            TextXAlignment = Enum.TextXAlignment.Left,
+        }, c)
+        cells[name] = mk("TextLabel", {
+            Size = UDim2.new(1, -16, 0, 22),
+            Position = UDim2.new(0, 10, 0, 22),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.GothamBold,
+            Text = "0",
+            TextSize = 16,
+            TextColor3 = TXT,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, c)
+    end
+
+    mk("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 16),
+        Position = UDim2.new(0, 14, 1, -24),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        Text = "discord.gg/CU3TMcJYG3  ·  Right Shift",
+        TextSize = 10,
+        TextColor3 = DIM,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, panel)
+
+    game:GetService("UserInputService").InputBegan:Connect(function(i, gpe)
+        if not gpe and i.KeyCode == Enum.KeyCode.RightShift then
+            panel.Visible = not panel.Visible
+        end
+    end)
+
+    -- live rainbow cycle
+    task.spawn(function()
+        local hue = 0
+        while sg.Parent do
+            hue = (hue + 0.01) % 1
+            local col = Color3.fromHSV(hue, 0.9, 1)
+            local colLt = Color3.fromHSV((hue + 0.1) % 1, 0.7, 1)
+            if title then title.TextColor3 = col end
+            if sub then sub.TextColor3 = colLt end
+            if panelStroke then panelStroke.Color = col end
+            for _, cs in ipairs(cellStrokes) do
+                cs.Color = Color3.fromHSV((hue + 0.15) % 1, 0.6, 0.85)
+            end
+            task.wait(0.04)
+        end
+    end)
+
+    while sg.Parent do
+        cells.Listed.Text = tostring(ST.listed)
+        cells.Sales.Text = tostring(ST.sales)
+        cells.Earned.Text = fmtNum(ST.earned)
+        cells["RAP Cache"].Text = fmtNum(ST.rapEntries)
+        sub.Text = (ST.phase or "...") .. "  ·  " .. (running and "running" or "stopped")
+        task.wait(0.5)
+    end
+end)
+
+log("=== Gay DNX Hub Booth Seller started ===")
+task.spawn(connectAddHistoryListener)
+if KEY_URL ~= "" then
+    log("Verifying key...")
+    local hwid="unknown"
+    local ok0,id0=pcall(function()
+        if gethwid then return gethwid() end
+        return game:GetService("RbxAnalyticsService"):GetClientId()
+    end)
+    if ok0 and id0 and id0~="" then hwid=tostring(id0) end
+    if USER_KEY=="" then log("No key set"); running=false; return end
+    local resp=httpPost(KEY_URL.."/verify",{key=USER_KEY,hwid=hwid})
+    if not resp then log("Key server unreachable"); running=false; return end
+    local ok2,data=pcall(HTTP.JSONDecode,HTTP,resp)
+    if not ok2 or not data then log("Invalid key response"); running=false; return end
+    if not data.valid then log("Key rejected: "..tostring(data.message)); running=false; return end
+    log("Key valid - "..tostring(data.message))
+end
+local rapOk, rapInfo
+for attempt=1,3 do rapOk,rapInfo=fetchRAP(); if rapOk then break end; task.wait(3) end
+if not rapOk then log("RAP fetch failed stopping"); running=false; return end
+log("RAP loaded "..tostring(rapInfo).." entries")
+buildCategoryMap()
+local catCount=0; for _ in pairs(CATEGORY_MAP) do catCount=catCount+1 end
+log("Category map "..catCount.." items classified")
+local invMod
+for attempt=1,3 do
+    local ok1,mod=pcall(require, RS.Library.Client.InventoryCmds)
+    if not ok1 then task.wait(3); continue end
+    local cont,contDone=nil,false
+    task.spawn(function()
+        local ok,c=pcall(function() return mod.Container() end)
+        if ok and c then cont=c end; contDone=true
+    end)
+    local w=0; while not contDone and w<12 do task.wait(0.5); w=w+0.5 end
+    if cont then invMod=mod; invCont=cont; break end
+    task.wait(3)
+end
+if not invCont then log("Inventory failed stopping"); running=false; return end
+log("Inventory ready")
+if AUTO_CLAIM_MAIL then
+    if claimMail() then log("Claimed pending mail") end
+    task.spawn(function()
+        while running do
+            task.wait(20)
+            if not running then break end
+            local okC, did = pcall(claimMail)
+            if okC and did then log("Claimed pending mail") end
+        end
+    end)
+end
+local claimed=false
+for attempt=1,5 do if autoclaim() then claimed=true; break end; task.wait(4) end
+if not claimed then log("Booth claim failed stopping"); running=false; return end
+log("Booth claimed")
+task.wait(0.5); tpToBooth()
+task.spawn(dismissRestorePrompt)
+task.wait(3)
+removeAll()
+task.wait(1)
+listAll(invCont)
+if HOP_ENABLED then
+    task.spawn(function()
+        task.wait(HOP_MINUTES*60)
+        while running do serverHop(); task.wait(HOP_MINUTES*60) end
+    end)
+end
+pcall(startSaleListener)
+task.spawn(saleMonitorFallback)
+while running do
+    task.wait(RESTOCK_SEC)
+    if not running then break end
+    local w2=0; while relisting and w2<30 do task.wait(1); w2=w2+1 end
+    if not running then break end
+    if tick()-lastRapFetch>300 then fetchRAP() end
+    local available=getItemsToSell(invCont)
+    local hasUnlisted=false
+    for _,h in ipairs(available) do
+        if not listed[h.uid] then
+            local anyChunk=false
+            for tk in pairs(listed) do
+                if tk:sub(1,#h.uid+1)==h.uid.."#" then anyChunk=true; break end
+            end
+            if not anyChunk then hasUnlisted=true; break end
+        end
+    end
+    if not hasUnlisted then continue end
+    for uid in pairs(listedInfo) do
+        if not cachedBoothListings[uid] then listedInfo[uid]=nil; listed[uid]=nil end
+    end
+    removeAll(); task.wait(1)
+    if not myBooth() then
+        local reclaimed=false
+        for attempt=1,3 do if autoclaim() then reclaimed=true; break end; task.wait(3) end
+        if not reclaimed then log("Re-claim failed stopping"); running=false; break end
+        task.wait(0.5); tpToBooth()
+    end
+    task.wait(3)
+    listAll(invCont)
+end
