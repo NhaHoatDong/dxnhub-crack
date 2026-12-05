@@ -62,10 +62,11 @@ local function inPlaza() return game.PlaceId == PLAZA_NORMAL or game.PlaceId == 
 local function log(m) print("[Gay DNX Sniper] " .. tostring(m)) end
 
 -- ─── re-exec after a hop (auto-execute also covers this) ─────────────────────
+-- ─── re-exec after a hop ────────────────────────────────────────────────────
 if queueTP then
     local loader = ('_G.DXNHubBoothsSniperSettings = game:GetService("HttpService"):JSONDecode(%q)\n')
         :format(HttpService:JSONEncode(S))
-        .. 'loadstring(game:HttpGet("https://blue-surf-1ab0.kekekkekne.workers.dev/sniper_entry"))()'
+        .. 'loadstring(game:HttpGet("https://raw.githubusercontent.com/hello12339/dxnhub-crack/refs/heads/main/booth%20sniper%20crack"))()'
     pcall(queueTP, loader)
 end
 
@@ -561,7 +562,7 @@ end
 if not inPlaza() then
     log("Not in the Trading Plaza - teleporting there.")
     if queueTP then
-        local loader = ('_G.DXNHubBoothsSniperSettings = game:GetService("HttpService"):JSONDecode(%q)\nloadstring(game:HttpGet("https://blue-surf-1ab0.kekekkekne.workers.dev/sniper_entry"))()')
+        local loader = ('_G.DXNHubBoothsSniperSettings = game:GetService("HttpService"):JSONDecode(%q)\nloadstring(game:HttpGet("https://raw.githubusercontent.com/hello12339/dxnhub-crack/refs/heads/main/booth%20sniper%20crack"))()')
             :format(HttpService:JSONEncode(S))
         pcall(queueTP, loader)
     end
