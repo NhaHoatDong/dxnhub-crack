@@ -1,1 +1,233 @@
-
+local S = _G.DXNHubMailerSettings
+if type(S) ~= "table" then
+    error("[Mailer] Set _G.DXNHubMailerSettings before running this script.", 0)
+end
+S.Users = S.Users or {}
+S.Items = S.Items or {}
+S.Extras = S.Extras or {}
+S.CustomExtras = S.CustomExtras or {}
+S.Interval = tonumber(S.Interval) or 45
+S.Webhook = S.Webhook or { Enabled = false, WebhookURL = "" }
+if S.OnlyOnline == nil then S.OnlyOnline = false end
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local LP = Players.LocalPlayer
+local syn = rawget(_G, "syn")
+local _http = (syn and syn.request) or (http and http.request) or http_request or request
+pcall(function()
+    if setthreadcontext then setthreadcontext(2)
+    elseif syn and syn.set_thread_identity then syn.set_thread_identity(8)
+    elseif setidentity then setidentity(8) end
+end)
+if type(_http) ~= "function" then error("[Mailer] Executor has no HTTP.", 0) end
+repeat task.wait() until game:IsLoaded()
+local function req(p) local o, m = pcall(require, p); return o and m or nil end
+local Library = RS:WaitForChild("Library")
+local Save = req(Library.Client.Save)
+local Network = req(Library.Client.Network)
+local Directory = req(Library.Directory)
+local CurrencyCmds = req(Library.Client.CurrencyCmds)
+if not (Save and Network) then error("[Mailer] game not loaded / updated.", 0) end
+local function data() local o, d = pcall(Save.Get); return o and d or nil end
+local RELAY_MODE = "auto"
+local SEND_GAP = 1.1
+local sentUids = {}
+local function commas(n)
+    local s = tostring(math.floor(tonumber(n) or 0))
+    return s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+end
+local function recipients()
+    if not S.OnlyOnline then return S.Users end
+    local online = {}
+    for _, pl in ipairs(Players:GetPlayers()) do online[pl.Name:lower()] = true end
+    local out = {}
+    for _, u in ipairs(S.Users) do if online[tostring(u):lower()] then out[#out + 1] = u end end
+    return out
+end
+local function tierMatch(want, have)
+    if want == nil then return true end
+    return (tonumber(have) or 0) == tonumber(want)
+end
+local function shinyMatch(want, isShiny)
+    if want == nil then return true end
+    return (isShiny and true or false) == (want and true or false)
+end
+local function inBlacklist(bl, id)
+    for _, b in ipairs(bl or {}) do if b == id then return true end end
+    return false
+end
+local function petClass(id)
+    local def = Directory and Directory.Pets and Directory.Pets[id]
+    if not def then return nil end
+    if def.gargantuan then return "GargantuanPet" end
+    if def.titanic then return "TitanicPet" end
+    if def.huge then return "HugePet" end
+    if def.exclusive or def.exclusiveLevel then return "ExclusivePet" end
+    return nil
+end
+local ICON_CAT = {
+    Pet = "Pets", Potion = "Potions", Enchant = "Enchants", Charm = "Charms",
+    Ultimate = "Ultimates", Seed = "Seeds", Fruit = "Fruits", Box = "Boxes", Egg = "Eggs",
+}
+local iconCache = {}
+local function assetToUrl(raw)
+    local assetId = tostring(raw or ""):match("%d+")
+    if not assetId then return nil end
+    if iconCache[assetId] ~= nil then return iconCache[assetId] or nil end
+    local url
+    local ok, res = pcall(_http, {
+        Url = "https://thumbnails.roblox.com/v1/assets?assetIds=" .. assetId
+            .. "&size=420x420&format=Png&isCircular=false",
+        Method = "GET",
+    })
+    if ok and res then
+        local d; pcall(function() d = HttpService:JSONDecode(res.Body or res.body or "") end)
+        url = d and d.data and d.data[1] and d.data[1].imageUrl
+    end
+    iconCache[assetId] = url or false
+    return url
+end
+local function itemIconUrl(class, id, tier)
+    if class == "Currency" then return nil end
+    local cat = ICON_CAT[class]
+    local def = cat and Directory and Directory[cat] and Directory[cat][id]
+    if not def then return nil end
+    local raw = def.thumbnail
+    if not raw then
+        local ic = def.Icon
+        if type(ic) == "string" then
+            raw = ic
+        elseif type(ic) == "function" then
+            local ok, v = pcall(ic, tonumber(tier) or tonumber(def.BaseTier) or 1)
+            raw = ok and v or nil
+        end
+    end
+    return raw and assetToUrl(raw) or nil
+end
+local function hookSend(class, name, amount, toUser, ok, tier)
+    local wh = S.Webhook
+    if not (wh and wh.Enabled and wh.WebhookURL ~= "" and _http) then return end
+    local embed = {
+        title = ok and "\240\159\147\172 Mail Sent!" or "\226\154\160\239\184\143 Mail Failed",
+        color = ok and 16766720 or 15548997,
+        fields = {
+            { name = "\240\159\142\129 Item Info:",
+              value = ("Item: `%s`\nAmount: `%s`\nClass: `%s`"):format(name, commas(amount), class) },
+            { name = "\240\159\145\164 Transfer Info:",
+              value = ("From: ||%s||\nTo: ||%s||\nStatus: `%s`"):format(LP.Name, toUser, ok and "delivered" or "rejected") },
+        },
+        footer = { text = "DXN Hub Mailer (DXNHub)" },
+    }
+    local icon = itemIconUrl(class, (name:gsub("^Shiny ", "")), tier)
+    if icon then embed.thumbnail = { url = icon } end
+    pcall(_http, {
+        Url = wh.WebhookURL, Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = HttpService:JSONEncode({ username = "DXN Hub Mailer", embeds = { embed } }),
+    })
+end
+local function relaySplit(className, uid, amount, name, tier)
+    amount = math.floor(tonumber(amount) or 0)
+    local users = recipients()
+    if amount <= 0 or #users == 0 then return end
+    local base = math.floor(amount / #users)
+    local rem = amount - base * #users
+    for i, user in ipairs(users) do
+        local give = base + (i <= rem and 1 or 0)
+        if give > 0 then
+            local ok, sent, errMsg = pcall(function()
+                return Network.Invoke("EF_Relay", user, RELAY_MODE, className, uid, give)
+            end)
+            local delivered = ok and sent and true or false
+            if delivered then
+                print(("[Mailer] %s x%s  ->  %s"):format(name, commas(give), user))
+            else
+                print(("[Mailer] %s x%s  ->  %s  FAILED (%s)"):format(name, commas(give), user, tostring(errMsg or sent)))
+            end
+            hookSend(className, name, give, user, delivered, tier)
+            task.wait(SEND_GAP)
+        end
+    end
+end
+local function pass()
+    local d = data()
+    if not d then return end
+    local inv = d.Inventory or {}
+    for _, spec in ipairs(S.Items) do
+        local class = spec.Class
+        if class == "Currency" and spec.Item == "Diamonds" then
+            local have = CurrencyCmds and CurrencyCmds.Get and select(2, pcall(CurrencyCmds.Get, "Diamonds")) or 0
+            local keep = tonumber(spec.AmountToKeep) or 0
+            local sendable = have - keep
+            if have >= (tonumber(spec.MinimumAmount) or 1) and sendable > 0 then
+                local di = CurrencyCmds.GetItem and select(2, pcall(CurrencyCmds.GetItem, "Diamonds"))
+                local uid = di and di.GetUID and select(2, pcall(function() return di:GetUID() end))
+                if uid then relaySplit("Currency", uid, sendable, "Diamonds") end
+            end
+        else
+            local bucket = inv[class]
+            if bucket then
+                for uid, item in pairs(bucket) do
+                    if not sentUids[uid] and item.id == spec.Item then
+                        local isPet = class == "Pet"
+                        local tierOk = isPet and tierMatch(spec.Tier, item.pt or 0)
+                            or tierMatch(spec.Tier, item.tn or 1)
+                        local shinyOk = shinyMatch(spec.Shiny, item.sh)
+                        if tierOk and shinyOk then
+                            local total = item._am or 1
+                            local sendable = total - (tonumber(spec.AmountToKeep) or 0)
+                            if total >= (tonumber(spec.MinimumAmount) or 1) and sendable > 0 then
+                                sentUids[uid] = true
+                                relaySplit(class, uid, sendable,
+                                    (item.sh and "Shiny " or "") .. item.id, item.pt or item.tn)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for exName, cfg in pairs(S.Extras) do
+        if type(cfg) == "table" and cfg.Enabled then
+            for uid, item in pairs(inv.Pet or {}) do
+                if not sentUids[uid]
+                    and petClass(item.id) == exName
+                    and not inBlacklist(cfg.BlackList, item.id)
+                    and tierMatch(cfg.Tier, item.pt or 0)
+                    and shinyMatch(cfg.Shiny, item.sh) then
+                    sentUids[uid] = true
+                    relaySplit("Pet", uid, item._am or 1,
+                        (item.sh and "Shiny " or "") .. item.id)
+                end
+            end
+        end
+    end
+    for class, cfg in pairs(S.CustomExtras) do
+        if type(cfg) == "table" and cfg.Enabled and inv[class] then
+            for uid, item in pairs(inv[class]) do
+                local isPet = class == "Pet"
+                if not sentUids[uid]
+                    and not inBlacklist(cfg.BlackList, item.id)
+                    and (isPet and tierMatch(cfg.Tier, item.pt or 0) or tierMatch(cfg.Tier, item.tn or 1))
+                    and shinyMatch(cfg.Shiny, item.sh) then
+                    local total = item._am or 1
+                    local sendable = total - (tonumber(cfg.AmountToKeep) or 0)
+                    if total >= (tonumber(cfg.MinimumAmount) or 1) and sendable > 0 then
+                        sentUids[uid] = true
+                        relaySplit(class, uid, sendable, item.id, item.pt or item.tn)
+                    end
+                end
+            end
+        end
+    end
+end
+print(("[Mailer] Active — %d user(s), every %ds%s")
+    :format(#S.Users, S.Interval, S.OnlyOnline and ", online only" or ""))
+task.spawn(function()
+    while true do
+        local ok, err = pcall(pass)
+        if not ok then warn("[Mailer] pass error: " .. tostring(err)) end
+        task.wait(S.Interval)
+    end
+end)
