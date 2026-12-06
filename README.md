@@ -16,9 +16,9 @@ I'm sharing this because I don't think people should be paying for something tha
 
 This repository currently includes:
 
-- **PS99** — the main Pet Simulator 99 script.
-- **Booth Sniper** — scans Trading Plaza booths for listings that match your settings.
-- **Booth Seller** — manages booth listings using your configuration.
+- **PS99** - the main Pet Simulator 99 script.
+- **Booth Sniper** - scans Trading Plaza booths for listings that match your settings.
+- **Booth Seller** - manages booth listings using your configuration.
 
 ## How to use
 
