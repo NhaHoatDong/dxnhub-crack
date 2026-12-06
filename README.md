@@ -10,6 +10,18 @@ I'm sharing this because I don't think people should be paying for something tha
 
 **I wouldn't recommend buying DXN Hub.**
 
+## To everyone else
+
+Feel free to skid whatever you want from DXN Hub. Take their scripts, rip apart the source, reuse whatever you find, I genuinely don't give a shit. It's all here. Do whatever you want with it.
+
+## To the owners of DXN Hub
+
+Honestly, do better. Your key system is a joke, your scripts aren't worth the price, and apparently it takes less time to crack your protection than it does to make an account.
+
+Update your key system, fix your scripts and stop charging people for something you clearly haven't put enough effort into.
+
+Your source is public now. Maybe take this as a wake-up call.
+
 ---
 
 ## Scripts
