@@ -1,1 +1,1689 @@
--- wait autorank soon
+-- Gay DNX Hub — PS99 Progression / Auto-Rank Bot (rainbow edition)
+-- Phase 1: rush every world + every zone + every rebirth as fast as possible.
+-- Phase 2: once fully progressed, complete rank goals in the best zone (ranking is
+--          automatic once goal stars fill). "Hatch N legendary" pauses everything and
+--          detours to the Bloomcourt Terrace Egg until done.
+-- CFrame snapping/remote spam were assumed to be fine here, but on long sessions
+-- Roblox's own network-behavior check disconnects with code 268 "Unexpected client
+-- behavior" once enough instant HRP teleports stack up - see driftSnap() below.
+-- Re-running the script cleanly replaces the previous instance (PR_GEN guard).
+--
+-- Load order: run your settings script (sets getgenv().Config), then loadstring(this)().
+print("[Gay DNX PR] Progression/Auto-Rank bot loading...")
+
+local syn = rawget(_G, "syn") or (getgenv and rawget(getgenv(), "syn")) or nil
+
+-- Some executors run the web-loader chunk in a capability-stripped thread.
+pcall(function()
+    if setthreadcontext then setthreadcontext(2)
+    elseif syn and syn.set_thread_identity then syn.set_thread_identity(8)
+    elseif setthreadidentity then setthreadidentity(8)
+    elseif set_thread_identity then set_thread_identity(8)
+    elseif setidentity then setidentity(8) end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Config
+-- ---------------------------------------------------------------------------
+if not getgenv().Config then
+    error("[Gay DNX PR] Run the settings script first, then loadstring this.", 0)
+end
+local Config = getgenv().Config
+local function def(k, v) if Config[k] == nil then Config[k] = v end end
+def("FPSBooster", true)
+def("UltraFPS", false)
+def("InfinitePetSpeed", true)
+def("AutoGifts", true)
+def("Webhook", "")
+-- Config.StopAt        = {Rank=N}  : pause the bot at that rank   (also accepts StopAtRank = N)
+-- Config.KickWhenReachGoal = {Rank=N} : kick you out of the game at that rank
+-- Config.EquipEnchants = {"Coins", ...} : keep these enchants equipped (best tier owned)
+
+-- accept the old settings-script shapes
+local STOP_RANK = Config.StopAtRank
+    or (type(Config.StopAt) == "table" and Config.StopAt.Rank)
+local KICK_RANK = type(Config.KickWhenReachGoal) == "table" and Config.KickWhenReachGoal.Rank
+
+-- ---------------------------------------------------------------------------
+-- HTTP (webhook only)
+-- ---------------------------------------------------------------------------
+local _http = (syn and syn.request) or (http and http.request) or (request ~= nil and request) or nil
+
+-- ---------------------------------------------------------------------------
+-- Services / library
+-- ---------------------------------------------------------------------------
+repeat task.wait() until game:IsLoaded()
+
+local Players    = game:GetService("Players")
+local RS         = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local LP         = Players.LocalPlayer
+
+local Library = RS:WaitForChild("Library")
+
+local function safeRequire(inst)
+    if not inst then return nil end
+    local ok, m = pcall(require, inst)
+    if not ok then warn("[Gay DNX PR] require failed: " .. tostring(inst) .. " -> " .. tostring(m)); return nil end
+    return m
+end
+
+-- Rate-limit the periodic drift-correction re-snaps below. Each is an instant CFrame
+-- write, which replicates as a one-frame teleport; enough of those across a long
+-- farming session trip Roblox's own network-behavior kick even though none looks
+-- unusual on its own.
+local lastDriftSnapAt = 0
+local function driftSnap(hrp, cframe, minInterval)
+    if not hrp then return end
+    local now = os.clock()
+    if now - lastDriftSnapAt < (minInterval or 1.5) then return end
+    lastDriftSnapAt = now
+    hrp.CFrame = cframe
+end
+
+local C          = Library:WaitForChild("Client")
+local Directory  = safeRequire(Library.Directory)
+local Save       = safeRequire(C.Save)
+local Network    = safeRequire(C.Network)
+local ZoneCmds   = safeRequire(C.ZoneCmds)
+local RebirthCmds= safeRequire(C.RebirthCmds)
+local TeleportMapCmds = safeRequire(C.TeleportMapCmds)
+local MapCmds    = safeRequire(C.MapCmds)
+local BreakableCmds = safeRequire(C.BreakableCmds)
+local AutoFarmCmds  = safeRequire(C.AutoFarmCmds)
+local PlayerPet  = safeRequire(C.PlayerPet)
+local EggCmds    = safeRequire(C.EggCmds)
+local PotionCmds = safeRequire(C.PotionCmds)
+local RankCmds   = safeRequire(C.RankCmds)
+local QuestCmds  = safeRequire(C.QuestCmds)
+local Balancing  = safeRequire(Library.Balancing)
+local CurrencyCmds = safeRequire(C.CurrencyCmds)
+local WorldsUtil = safeRequire(Library.Util and Library.Util.WorldsUtil)
+local RanksUtil  = safeRequire(Library.Util and Library.Util.RanksUtil)
+local QuestGoals = (safeRequire(Library.Types and Library.Types.Quests) or {}).Goals or {}
+local ZonesDir   = safeRequire(Library.Directory.Zones)
+local EggsDir    = safeRequire(Library.Directory.Eggs)
+local EggsUtil   = safeRequire(Library.Util and Library.Util.EggsUtil)
+local PetsDir    = safeRequire(Library.Directory.Pets)
+local RarityDir  = safeRequire(Library.Directory.Rarity)
+local MasteryCmds = safeRequire(C.MasteryCmds)
+
+if not (Save and Network and ZoneCmds and RebirthCmds and TeleportMapCmds and WorldsUtil) then
+    error("[Gay DNX PR] Missing core library modules - game not fully loaded or updated.", 0)
+end
+
+-- Potions above a certain tier are locked behind Potions mastery level. Trying to consume
+-- one that's locked silently does nothing (this is what got the bot "stuck on tier XI").
+-- Always fall back to the highest tier the account can actually use.
+local function canUsePotionTier(t)
+    if not (MasteryCmds and MasteryCmds.CanUsePotion) then return true end
+    local ok, v = pcall(MasteryCmds.CanUsePotion, t)
+    return not ok or v ~= false
+end
+local function canUseEnchantTier(t)
+    if not (MasteryCmds and MasteryCmds.CanUseEnchant) then return true end
+    local ok, v = pcall(MasteryCmds.CanUseEnchant, t)
+    return not ok or v ~= false
+end
+
+local function getData()
+    local ok, d = pcall(Save.Get)
+    return ok and d or nil
+end
+
+-- Each PS99 world is a SEPARATE Roblox place (W1 8737899170, W2 16498369169,
+-- W3 17503543197, W4 140403681187145) all under universe 3317771874.
+-- TeleportMapCmds.TeleportWorlds(n) does a real place teleport, so the script must
+-- requeue itself (see queue_on_teleport below) and only run while we're in the universe.
+local PS99_UNIVERSE = 3317771874
+local WORLD_PLACE = { [8737899170] = 1, [16498369169] = 2, [17503543197] = 3, [140403681187145] = 4 }
+local function inPS99()
+    return game.GameId == PS99_UNIVERSE
+end
+local function currentWorldPlace()
+    return WORLD_PLACE[game.PlaceId]
+end
+
+-- Each PS99 world is a separate Roblox place, so Phase 1 does a real place teleport to
+-- cross worlds. Default loader is the Gay DNX autorank crack URL; override with
+-- getgenv().PR_LOADER or Config.LoaderURL if needed.
+do
+    local DEFAULT_LOADER_URL = "https://raw.githubusercontent.com/hello12339/dxnhub-crack/main/autorank%20crack"
+    local q = (syn and syn.queue_on_teleport) or queue_on_teleport or queueonteleport or queue_on_tp
+    local loader = getgenv().PR_LOADER
+        or (Config.LoaderURL and ("loadstring(game:HttpGet(%q))()"):format(Config.LoaderURL))
+        or ("loadstring(game:HttpGet(%q))()"):format(DEFAULT_LOADER_URL)
+    if q and loader and loader ~= "" then
+        pcall(q, loader)
+        print("[Gay DNX PR] queued for teleport re-exec")
+    else
+        print("[Gay DNX PR] world hops rely on your auto-execute to relaunch this script")
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Shared state
+-- ---------------------------------------------------------------------------
+-- Generation guard: running this script again bumps PR_GEN, and every worker loop /
+-- connection below checks alive(), so the previous instance's threads all exit cleanly
+-- instead of stacking a second set on top (which froze the client during testing).
+getgenv().PR_GEN = (getgenv().PR_GEN or 0) + 1
+local GEN = getgenv().PR_GEN
+local function alive() return getgenv().PR_GEN == GEN end
+
+local PR = {
+    phase = 1,            -- 1 = progression, 2 = auto-rank
+    mode  = "RANK_FARM",  -- phase 2 sub-state: RANK_FARM | RARE_HATCH | EGG_HATCH
+    targetZone = nil,     -- zone name the farm worker should park in
+    bestEggId  = nil,
+    bestEggNum = nil,
+    bestEggMax = 1,
+    detourEggId = nil,
+    detourEggNum = nil,
+    status = "boot",
+    lastRank = 0,
+}
+getgenv().PRState = PR
+
+local MAX_WORLD = (WorldsUtil.GetMaximumWorldNumber and WorldsUtil.GetMaximumWorldNumber()) or 4
+
+-- "Hatch N Legendary (or above)" goal: hardcoded to the Bloomcourt Terrace Egg
+-- (World 4, so no cross-place teleport). While this runs the bot PAUSES farming and
+-- everything else, parks at that egg, and hatches it until the goal completes.
+local RARE_HATCH_ZONE = "Bloomcourt Terrace"
+local RARE_HATCH_EGG  = "Bloomcourt Terrace Egg"
+local RARE_HATCH_EGG_NUM = 285
+local function rankFarming() return PR.phase == 2 and PR.mode == "RANK_FARM" end
+
+-- ---------------------------------------------------------------------------
+-- Helpers
+-- ---------------------------------------------------------------------------
+local FINAL_WORLD_ZONE_NUM = 0
+do
+    if type(ZonesDir) == "table" then
+        for _, z in pairs(ZonesDir) do
+            if type(z) == "table" and z.WorldNumber == MAX_WORLD and (z.ZoneNumber or 0) > FINAL_WORLD_ZONE_NUM then
+                FINAL_WORLD_ZONE_NUM = z.ZoneNumber
+            end
+        end
+    end
+end
+
+local function maxOwnedZoneNumber()
+    local ok, _, zd = pcall(function() return ZoneCmds.GetMaxOwnedZone() end)
+    if ok and type(zd) == "table" and zd.ZoneNumber then return zd.ZoneNumber end
+    -- fallback: scan save
+    local d = getData()
+    local mx = 0
+    if d and d.UnlockedZones and type(ZonesDir) == "table" then
+        for _, z in pairs(ZonesDir) do
+            if type(z) == "table" and z.ZoneName and d.UnlockedZones[z.ZoneName] and (z.ZoneNumber or 0) > mx then
+                mx = z.ZoneNumber
+            end
+        end
+    end
+    return mx
+end
+
+local function bestZoneName()
+    local ok, name = pcall(function() return (ZoneCmds.GetMaxOwnedZone()) end)
+    if ok and type(name) == "string" then return name end
+    return nil
+end
+
+local function nextGate()
+    local ok, _, zd = pcall(function() return ZoneCmds.GetNextZone() end)
+    if ok and type(zd) == "table" then return zd end
+    return nil
+end
+
+local function currentZone()
+    if not MapCmds then return nil end
+    local ok, z = pcall(MapCmds.GetCurrentZone)
+    return ok and z or nil
+end
+
+-- Debounced zone acquisition. Never call teleport more than once every TP_COOLDOWN
+-- seconds; spamming TeleportZones/TeleportWorlds melts the client and can bounce it
+-- to another place.
+local TP_COOLDOWN = 6
+local _lastTpAt, _lastTpTarget = 0, nil
+local function ensureInZone(name)
+    if not name or not inPS99() then return false end
+    if currentZone() == name then return true end
+    local now = os.clock()
+    if _lastTpTarget == name and (now - _lastTpAt) < TP_COOLDOWN then return false end
+    _lastTpAt, _lastTpTarget = now, name
+    pcall(function()
+        local zd = type(ZonesDir) == "table" and ZonesDir[name]
+        local w = zd and zd.WorldNumber
+        if w and WorldsUtil.GetWorldNumber() ~= w
+            and TeleportMapCmds.CanTeleportToWorld
+            and select(2, pcall(TeleportMapCmds.CanTeleportToWorld, w)) then
+            TeleportMapCmds.TeleportWorlds(w)
+            return
+        end
+        TeleportMapCmds.TeleportZones(name)
+    end)
+    return false
+end
+
+-- Find the BREAK_ZONE part for a zone by walking workspace.Map*/<num> | <name>/INTERACT/
+-- BREAK_ZONES/BREAK_ZONE. GetCurrentZone() returning the zone name does NOT mean the
+-- character is inside the dotted farm box - we must snap the HRP onto this part.
+local function breakZonePartFor(zoneName)
+    if not zoneName then return nil end
+    for _, mapf in ipairs(workspace:GetChildren()) do
+        if mapf.Name:sub(1, 3) == "Map" then
+            for _, zf in ipairs(mapf:GetChildren()) do
+                -- folder is "<num> | <ZoneName>" - match the name part exactly
+                if zf.Name == zoneName or zf.Name:match("^%d+%s*|%s*(.+)$") == zoneName then
+                    local interact = zf:FindFirstChild("INTERACT")
+                    local bz = interact and interact:FindFirstChild("BREAK_ZONES")
+                    if not bz then return nil end
+                    -- a zone can have several BREAK_ZONE parts (main farm area + a small
+                    -- Boss Chest box). Always pick the LARGEST - that's the main area.
+                    local best, bestVol
+                    for _, p in ipairs(bz:GetChildren()) do
+                        if p:IsA("BasePart") then
+                            local vol = p.Size.X * p.Size.Z
+                            if not bestVol or vol > bestVol then best, bestVol = p, vol end
+                        end
+                    end
+                    return best
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function zoneForZoneNumber(num)
+    num = math.floor(tonumber(num) or 0)
+    if type(ZonesDir) ~= "table" then return nil end
+    for _, z in pairs(ZonesDir) do
+        if type(z) == "table" and math.floor(z.ZoneNumber or -1) == num then return z end
+    end
+    return nil
+end
+local function zoneNameForZoneNumber(num)
+    local z = zoneForZoneNumber(num)
+    return z and z.ZoneName
+end
+
+-- ---------------------------------------------------------------------------
+-- FPS boosters / anti-AFK / pet speed / egg animation kill
+-- ---------------------------------------------------------------------------
+if Config.FPSBooster then
+    pcall(function()
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        game:GetService("Lighting").GlobalShadows = false
+        game:GetService("Lighting").FogEnd = 9e9
+    end)
+end
+if Config.UltraFPS then
+    pcall(function() RunService:Set3dRenderingEnabled(false) end)
+end
+
+task.spawn(function()
+    local VIM = game:GetService("VirtualInputManager")
+    while alive() do
+        task.wait(480)
+        pcall(function()
+            VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+            task.wait(0.1)
+            VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+        end)
+    end
+end)
+
+pcall(function()
+    if not PlayerPet then return end
+    local orig = PlayerPet.CalculateSpeedMultiplier
+    if not orig then return end
+    PlayerPet.CalculateSpeedMultiplier = function(...)
+        if not Config.InfinitePetSpeed then return orig(...) end
+        return 200
+    end
+end)
+
+task.spawn(function()
+    pcall(function()
+        local net = RS:FindFirstChild("Network")
+        if net and getconnections then
+            local r = net:FindFirstChild("Eggs_PlayOpenAnimation")
+            if r then for _, c in ipairs(getconnections(r.OnClientEvent)) do pcall(function() c:Disconnect() end) end end
+        end
+    end)
+    while alive() do
+        pcall(function()
+            local things = workspace:FindFirstChild("__THINGS")
+            local re = things and things:FindFirstChild("RenderedEggs")
+            if re then for _, v in ipairs(re:GetChildren()) do if v.ClassName ~= "Highlight" then v:Destroy() end end end
+            local gui = LP:FindFirstChild("PlayerGui")
+            local eg = gui and gui:FindFirstChild("EggOpenAnimation")
+            if eg then eg.Enabled = false end
+        end)
+        task.wait(0.1)
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Best egg cache
+-- ---------------------------------------------------------------------------
+local function refreshBestEgg()
+    if type(EggsDir) ~= "table" then return end
+    local d = getData()
+    local unlocked = {}
+    for _, n in ipairs((d and d.UnlockedEggs) or {}) do unlocked[tonumber(n)] = true end
+    -- only eggs in the world we're actually in - other worlds are other Roblox places.
+    local curW = select(2, pcall(WorldsUtil.GetWorldNumber)) or 1
+    local bestId, bestNum = nil, -1
+    for id, e in pairs(EggsDir) do
+        if type(e) == "table" and e.eggNumber
+            and tonumber(e.worldNumber or e.WorldNumber) == curW then
+            local n = tonumber(e.eggNumber)
+            if n and unlocked[n] and n > bestNum then bestNum = n; bestId = id end
+        end
+    end
+    if bestId then
+        PR.bestEggId = bestId
+        PR.bestEggNum = bestNum
+        PR.bestEggMax = (EggCmds and EggCmds.GetMaxHatch and select(2, pcall(EggCmds.GetMaxHatch, bestId))) or 1
+    end
+end
+refreshBestEgg()
+
+-- the egg that belongs to a given zone (each zone has one). Used so Phase 1 hatches the
+-- egg it's standing next to instead of a far-away "best" egg it can't reach.
+local function unlockedEggSet()
+    local s, d = {}, getData()
+    for _, n in ipairs((d and d.UnlockedEggs) or {}) do s[tonumber(n)] = true end
+    return s
+end
+local function eggIdForZone(zoneName)
+    if type(EggsDir) ~= "table" or type(ZonesDir) ~= "table" then return nil end
+    local z = ZonesDir[zoneName]
+    if not z then return nil end
+    for id, e in pairs(EggsDir) do
+        if type(e) == "table" and e.zoneNumber
+            and math.floor(tonumber(e.zoneNumber) or -1) == math.floor(z.ZoneNumber or -2) then
+            return id
+        end
+    end
+    return nil
+end
+local function eggWorld(e)
+    return tonumber(e and (e.worldNumber or e.WorldNumber))
+end
+local function eggIdByNumber(n)
+    if EggsUtil and EggsUtil.GetIdByNumber then
+        local ok, id = pcall(EggsUtil.GetIdByNumber, n)
+        if ok and type(id) == "string" then return id end
+    end
+    for id, e in pairs(EggsDir or {}) do
+        if type(e) == "table" and tonumber(e.eggNumber) == n then return id end
+    end
+end
+-- The egg's physical capsule part. Every egg of the CURRENT world is streamed into
+-- workspace.__THINGS.ZoneEggs regardless of ownership, so we can CFrame-snap to any of
+-- them; eggs of other worlds are in another Roblox place and unreachable.
+local function eggPartForNum(n)
+    if EggsUtil and EggsUtil.GetEggPart then
+        local ok, p = pcall(EggsUtil.GetEggPart, tonumber(n))
+        if ok and typeof(p) == "Instance" then return p end
+    end
+    local ze = workspace:FindFirstChild("__THINGS")
+    ze = ze and ze:FindFirstChild("ZoneEggs")
+    if ze then
+        for _, w in ipairs(ze:GetChildren()) do
+            local cap = w:FindFirstChild(tostring(n) .. " - Egg Capsule")
+            if cap then return cap:FindFirstChild("Center") or cap end
+        end
+    end
+end
+-- Highest-number egg we can actually hatch right now: has a capsule in this world and is
+-- unlocked (or we unlock it here). Returns (eggNumber, eggId).
+local function bestReachableEgg()
+    local curW = select(2, pcall(WorldsUtil.GetWorldNumber)) or 1
+    local d = getData()
+    local unlockedZones = (d and d.UnlockedZones) or {}
+    local unlocked = {}
+    for _, x in ipairs((d and d.UnlockedEggs) or {}) do unlocked[tonumber(x)] = true end
+    local bestN
+    for id, e in pairs(EggsDir or {}) do
+        if type(e) == "table" and eggWorld(e) == curW then
+            local n = tonumber(e.eggNumber)
+            -- the capsule part streams in for every zone in the world regardless of
+            -- ownership (see eggPartForNum's comment) - without this check the bot
+            -- would happily teleport into zones it hasn't unlocked trying to reach them
+            local zone = zoneForZoneNumber(e.zoneNumber)
+            local zoneOwned = not zone or unlockedZones[zone.ZoneName] == true
+            if n and zoneOwned and eggPartForNum(n) and (not bestN or n > bestN) then
+                local avail = not (EggCmds and EggCmds.IsEggAvailable)
+                    or select(2, pcall(EggCmds.IsEggAvailable, id))
+                if avail then bestN = n end
+            end
+        end
+    end
+    if not bestN then return nil end
+    if not unlocked[bestN] and EggCmds then
+        pcall(Network.Invoke, "Eggs_RequestUnlock", eggIdByNumber(bestN))
+    end
+    return bestN, eggIdByNumber(bestN)
+end
+
+-- Auto-unlock eggs (Phase 2 only - during progression every coin goes to the next gate).
+-- Unlock every egg of the CURRENT world that has a streamed capsule and isn't ours yet -
+-- unlocking is cheap and it's the only way "hatch your best egg" goals can ever finish.
+task.spawn(function()
+    while alive() do
+        pcall(function()
+            if PR.phase ~= 2 then return end
+            if not (EggCmds and EggsDir) then return end
+            local curW = select(2, pcall(WorldsUtil.GetWorldNumber)) or 1
+            local unlocked = unlockedEggSet()
+            for id, e in pairs(EggsDir) do
+                if type(e) == "table" and eggWorld(e) == curW then
+                    local n = tonumber(e.eggNumber)
+                    if n and not unlocked[n] and eggPartForNum(n)
+                        and (not EggCmds.IsEggAvailable or select(2, pcall(EggCmds.IsEggAvailable, id))) then
+                        pcall(Network.Invoke, "Eggs_RequestUnlock", id)
+                        task.wait(0.1)
+                    end
+                end
+            end
+            refreshBestEgg()
+        end)
+        task.wait(10)
+    end
+end)
+
+
+-- ---------------------------------------------------------------------------
+-- Goal inspection (phase 2)
+-- ---------------------------------------------------------------------------
+local G = QuestGoals
+local function activeGoals()
+    local d = getData()
+    local out = {}
+    for _, g in pairs((d and d.Goals) or {}) do
+        if type(g) == "table" and g.Type and (g.Progress or 0) < (g.Amount or 1) then
+            out[#out + 1] = g
+        end
+    end
+    return out
+end
+
+local function goalActive(...)
+    local want = {...}
+    for _, g in ipairs(activeGoals()) do
+        for _, t in ipairs(want) do if g.Type == t then return g end end
+    end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- FARM worker  (both phases, PR.targetZone driven)
+-- ---------------------------------------------------------------------------
+pcall(function()
+    if RS.Network:FindFirstChild("AutoFarm_Enable") then RS.Network.AutoFarm_Enable:InvokeServer() end
+    if RS.Network:FindFirstChild("AutoTapper_Toggle") then RS.Network.AutoTapper_Toggle:InvokeServer(true) end
+end)
+
+do
+    local farmedOnce = false
+    local lastBulk = 0
+    local tapCursor = 0
+    task.spawn(function()
+        while alive() do
+            local ok = pcall(function()
+                -- fully paused during a hatch detour (RARE_HATCH / EGG_HATCH)
+                if PR.phase == 2 and PR.mode ~= "RANK_FARM" then return end
+                local tgt = PR.targetZone
+                if not tgt or not inPS99() then return end
+
+                if not farmedOnce and AutoFarmCmds and AutoFarmCmds.IsEnabled
+                    and not AutoFarmCmds.IsEnabled() then
+                    pcall(AutoFarmCmds.Enable)
+                    farmedOnce = true
+                end
+
+                local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+
+                -- Breakables of the TARGET zone. They stream in for adjacent zones before
+                -- we're standing in them, so a freshly-unlocked next zone is reachable by a
+                -- plain CFrame hop - no cannon, no walking.
+                local list = {}
+                local things = workspace:FindFirstChild("__THINGS")
+                local folder = things and things:FindFirstChild("Breakables")
+                if folder then
+                    for _, inst in ipairs(folder:GetChildren()) do
+                        if inst:GetAttribute("ParentID") == tgt then list[#list + 1] = inst end
+                    end
+                end
+                if #list == 0 and BreakableCmds and BreakableCmds.AllByZoneAndClass then
+                    local okb, res = pcall(BreakableCmds.AllByZoneAndClass, tgt, "Normal")
+                    if okb and type(res) == "table" then
+                        for _, inst in pairs(res) do
+                            if typeof(inst) == "Instance" then list[#list + 1] = inst end
+                        end
+                    end
+                end
+
+                -- MOVEMENT. Always prefer a direct CFrame snap onto the target farm - it
+                -- works across zone boundaries in the same world, so buying a gate does NOT
+                -- send us to the cannon. Snap to the centroid of the live breakables, NOT
+                -- the BREAK_ZONE trigger part: on some zones (Fantasy Spawn, boss-chest
+                -- zones) that part is off to one side / not a standable floor, so landing
+                -- on it drops us and TeleportToZoneOnFall throws us 150 studs off the farm.
+                -- The cannon (ensureInZone -> TeleportZones) is only for when the target
+                -- zone isn't streamed in at all: genuinely far, or another world.
+                if hrp then
+                    if #list > 0 then
+                        local sum, pts = Vector3.zero, {}
+                        for _, inst in ipairs(list) do
+                            local p = inst:IsA("BasePart") and inst.Position
+                                or (inst.GetPivot and inst:GetPivot().Position)
+                            if p then pts[#pts + 1] = p; sum = sum + p end
+                        end
+                        if #pts > 0 then
+                            local c = sum / #pts
+                            local anchor, ad
+                            for _, p in ipairs(pts) do
+                                local dd = (p - c).Magnitude
+                                if not ad or dd < ad then ad, anchor = dd, p end
+                            end
+                            if anchor and (hrp.Position - anchor).Magnitude > 28 then
+                                driftSnap(hrp, CFrame.new(anchor + Vector3.new(0, 6, 0)))
+                            end
+                        end
+                    else
+                        -- target zone not streamed: break-zone part if it's the same world
+                        -- and exists, otherwise the game's teleport (may use the cannon).
+                        local zd = type(ZonesDir) == "table" and ZonesDir[tgt]
+                        local sameWorld = not (zd and zd.WorldNumber)
+                            or (select(2, pcall(WorldsUtil.GetWorldNumber)) == zd.WorldNumber)
+                        local part = sameWorld and breakZonePartFor(tgt)
+                        if typeof(part) == "Instance" and part:IsA("BasePart") then
+                            if (hrp.Position - part.Position).Magnitude > 40 then
+                                driftSnap(hrp, CFrame.new(part.Position + Vector3.new(0, 6, 0)))
+                            end
+                        else
+                            ensureInZone(tgt)
+                        end
+                        return
+                    end
+                end
+                if #list == 0 then return end
+
+                -- tap damage, round-robin instead of hitting every breakable every tick -
+                -- firing dozens of identical remotes every ~0.07s reads as an autoclicker
+                -- to Roblox's own network-behavior check and contributes to 268 kicks on
+                -- long sessions. Still cycles through the whole list, just spread out.
+                local batch = math.min(#list, 6)
+                for n = 1, batch do
+                    tapCursor = (tapCursor % #list) + 1
+                    local inst = list[tapCursor]
+                    local uid = inst:GetAttribute("BreakableUID") or inst.Name
+                    pcall(Network.UnreliableFire, "Breakables_PlayerDealDamage", uid)
+                end
+
+                -- keep OUR pets spread across the breakables. Re-target every ~0.18s so a
+                -- pet never sits idle after the breakable it was on breaks.
+                if os.clock() - lastBulk > 0.18 and PlayerPet and PlayerPet.GetByPlayer then
+                    lastBulk = os.clock()
+                    pcall(function()
+                        local pets = PlayerPet.GetByPlayer(LP)
+                        if type(pets) ~= "table" then return end
+                        local i = 0
+                        for _, pet in pairs(pets) do
+                            i = i + 1
+                            local target = list[((i - 1) % #list) + 1]
+                            if pet and pet.SetTarget and pet.BelongsToLocalPlayer then
+                                pcall(function()
+                                    if pet:BelongsToLocalPlayer() then pet:SetTarget(target) end
+                                end)
+                            end
+                        end
+                    end)
+                end
+            end)
+            task.wait(ok and 0.07 or 0.5)
+        end
+    end)
+end
+
+-- Equip best pets + ultimate
+task.spawn(function()
+    while alive() do
+        pcall(function() Network.Fire("Pets_EquipBest") end)
+        pcall(function()
+            local d = getData()
+            local id = d and (d.EquippedUltimateId or d.EquippedUltimate)
+            if id and RS.Network:FindFirstChild("Ultimates: Activate") then
+                Network.Invoke("Ultimates: Activate", id)
+            end
+        end)
+        task.wait(5)
+    end
+end)
+
+-- Orb collect - the dxn-hub way: widen the game's own pickup/collect radius so orbs are
+-- grabbed instantly from anywhere in the zone. No teleporting them to you, no pile on
+-- your head, no collect beam - they just vanish into your total.
+task.spawn(function()
+    local orbMod
+    for _, n in ipairs({ "OrbCmds", "MagicOrbCmds" }) do
+        local m = C:FindFirstChild(n)
+        local sub = m and (m:FindFirstChild("Orb") or m:FindFirstChild("MagicOrb"))
+        if sub then orbMod = safeRequire(sub) end
+        if orbMod then break end
+    end
+    if not orbMod then warn("[Gay DNX PR] orb module not found - orb auto-collect off"); return end
+    -- re-assert every second; the game's render loop can reset these from config
+    while alive() do
+        pcall(function()
+            orbMod.DefaultPickupDistance = 1e9
+            orbMod.CollectDistance = 1e9
+            if orbMod.PickupDistance ~= nil then orbMod.PickupDistance = 1e9 end
+        end)
+        task.wait(1)
+    end
+end)
+
+-- Lootbags: pull to the player and hide (no radius knob for these).
+local magnetConn
+magnetConn = RunService.RenderStepped:Connect(function()
+    if not alive() then magnetConn:Disconnect(); return end
+    local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local things = workspace:FindFirstChild("__THINGS")
+    local folder = things and things:FindFirstChild("Lootbags")
+    if not folder then return end
+    for _, item in ipairs(folder:GetChildren()) do
+        if item:IsA("BasePart") then
+            item.CFrame = hrp.CFrame
+            item.Transparency = 1; item.LocalTransparencyModifier = 1
+        elseif item:IsA("Model") then
+            if item.PrimaryPart then pcall(function() item:PivotTo(hrp.CFrame) end) end
+            for _, p in ipairs(item:GetDescendants()) do
+                if p:IsA("BasePart") then p.Transparency = 1; p.LocalTransparencyModifier = 1 end
+            end
+        end
+    end
+end)
+
+-- Auto buy egg slots + pet equip slots when rank has unlocked more and you can afford
+-- them. Egg slots are rank-gated (RankCmds.GetMaxPurchasableEggSlots) and cost Diamonds;
+-- equip slots are bought one at a time at the index PetEquipCmds.GetStatus says is "NEXT".
+task.spawn(function()
+    local PetEquipCmds = safeRequire(C.PetEquipCmds)
+    while alive() do
+        pcall(function()
+            local d = getData(); if not d then return end
+
+            -- egg slots
+            local owned = d.EggSlotsPurchased or 0
+            local maxBuyable = (RankCmds and RankCmds.GetMaxPurchasableEggSlots
+                and select(2, pcall(RankCmds.GetMaxPurchasableEggSlots))) or owned
+            for n = owned + 1, maxBuyable do
+                local price = Balancing and Balancing.CalcEggSlotPrice
+                    and select(2, pcall(Balancing.CalcEggSlotPrice, n))
+                local afford = not (CurrencyCmds and CurrencyCmds.CanAfford)
+                    or (type(price) == "number" and select(2, pcall(CurrencyCmds.CanAfford, "Diamonds", price)))
+                if afford then
+                    pcall(Network.Invoke, "EggHatchSlotsMachine_RequestPurchase", n)
+                    task.wait(0.15)
+                end
+            end
+
+            -- equip slots: buy whatever slot the game marks NEXT
+            if PetEquipCmds and PetEquipCmds.GetStatus then
+                for i = 1, 60 do
+                    local st = select(2, pcall(PetEquipCmds.GetStatus, i))
+                    if st == "NEXT" then
+                        pcall(Network.Invoke, "EquipSlotsMachine_RequestPurchase", i)
+                        task.wait(0.15)
+                    elseif st == "LOCKED" or st == nil then
+                        break
+                    end
+                end
+            end
+        end)
+        task.wait(15)
+    end
+end)
+
+-- Zone upgrade machines (Tap Damage / Luck / Drops per zone). These need proximity to
+-- the physical machine; best-effort - buy any that report interactable + affordable, and
+-- hammer them a few times to climb tiers. The machine for the zone we're farming is
+-- usually in range.
+task.spawn(function()
+    local uc = safeRequire(C.UpgradeCmds)
+    if not uc then return end
+    while alive() do
+        pcall(function()
+            for _, e in ipairs((uc.All and uc.All()) or {}) do
+                if e and e.UpgradeID and e.ZoneID
+                    and uc.CanInteractWith
+                    and select(2, pcall(uc.CanInteractWith, e.UpgradeID, e.ZoneID)) then
+                    for _ = 1, 6 do
+                        local ok, bought = pcall(uc.Purchase, e.UpgradeID, e.ZoneID)
+                        if not (ok and bought) then break end
+                        task.wait(0.2)
+                    end
+                end
+            end
+        end)
+        task.wait(6)
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- HATCH worker - PHASE 2 ONLY (no hatching during progression: coins go to gates).
+--  RARE_HATCH detour : "hatch N legendary" - teleport to Bloomcourt Terrace, hatch there.
+--  EGG_HATCH  detour : "hatch N best egg"  - teleport to that egg's zone, hatch there.
+--  RANK_FARM         : constantly hatch the egg of the zone we're farming in, so the
+--                      golden/rainbow workers always have feed - those goals then finish
+--                      the moment they appear.
+-- Hatching only needs you to be IN the egg's zone (verified) - no need to stand on the
+-- egg model - so nothing here moves the character during RANK_FARM.
+-- ---------------------------------------------------------------------------
+local function doHatch(id)
+    if not (id and EggCmds and EggCmds.RequestPurchase) then return end
+    local max = (EggCmds.GetMaxHatch and select(2, pcall(EggCmds.GetMaxHatch, id))) or 3
+    pcall(EggCmds.RequestPurchase, id, max)
+end
+
+task.spawn(function()
+    while alive() do
+        pcall(function()
+            if PR.phase ~= 2 then return end
+
+            if PR.mode == "RARE_HATCH" or PR.mode == "EGG_HATCH" then
+                local id = (PR.mode == "RARE_HATCH") and RARE_HATCH_EGG or PR.detourEggId
+                if not id then return end
+                local zn = zoneNameForZoneNumber((EggsDir[id] or {}).zoneNumber)
+                if zn and currentZone() ~= zn then ensureInZone(zn); return end
+                doHatch(id)          -- in the egg's zone -> that's enough
+            else
+                -- RANK_FARM: hatch the egg of whatever zone we're farming (no travel).
+                local cz = currentZone()
+                local zEgg = eggIdForZone(cz)
+                local n = zEgg and tonumber((EggsDir[zEgg] or {}).eggNumber)
+                if zEgg and n and unlockedEggSet()[n] then
+                    doHatch(zEgg)
+                elseif PR.bestEggId
+                    and zoneNameForZoneNumber((EggsDir[PR.bestEggId] or {}).zoneNumber) == cz then
+                    doHatch(PR.bestEggId)
+                end
+            end
+        end)
+        task.wait((PR.mode == "RARE_HATCH" or PR.mode == "EGG_HATCH") and 0.15 or 2)
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- GOAL workers (phase 2 - each no-ops unless its goal type is active)
+-- ---------------------------------------------------------------------------
+local function equippedSet(d)
+    local s = {}
+    for _, uid in pairs((d and d.EquippedPets) or {}) do s[uid] = true end
+    return s
+end
+
+-- Make golden pets. Also runs while a RAINBOW goal is active - rainbows are made from
+-- goldens, so we need to be converting the constantly-hatched normals -> goldens to feed it.
+task.spawn(function()
+    while alive() do
+        if rankFarming() and goalActive(G.GOLD_PET, G.BEST_GOLD_PET, G.RAINBOW_PET, G.BEST_RAINBOW_PET) then
+            pcall(function()
+                local d = getData()
+                local pets = d and d.Inventory and d.Inventory.Pet or {}
+                local eq = equippedSet(d)
+                local bestUID, bestAm = nil, -1
+                for uid, pet in pairs(pets) do
+                    if pet.pt == nil and not pet.sh and not pet.dm and not eq[uid] and (pet._am or 1) >= 10 then
+                        local am = pet._am or 1
+                        if am > bestAm then bestAm = am; bestUID = uid end
+                    end
+                end
+                if bestUID then
+                    Network.Invoke("GoldMachine_Activate", bestUID, math.floor(bestAm / 10))
+                end
+            end)
+        end
+        task.wait(1.5)
+    end
+end)
+
+-- Make rainbow pets
+task.spawn(function()
+    while alive() do
+        if rankFarming() and goalActive(G.RAINBOW_PET, G.BEST_RAINBOW_PET) then
+            pcall(function()
+                local d = getData()
+                local pets = d and d.Inventory and d.Inventory.Pet or {}
+                local eq = equippedSet(d)
+                local bestUID, bestAm = nil, -1
+                for uid, pet in pairs(pets) do
+                    if pet.pt == 1 and not pet.sh and not pet.dm and not eq[uid] and (pet._am or 1) >= 10 then
+                        local am = pet._am or 1
+                        if am > bestAm then bestAm = am; bestUID = uid end
+                    end
+                end
+                if bestUID then
+                    Network.Invoke("RainbowMachine_Activate", bestUID, math.floor(bestAm / 10))
+                end
+            end)
+        end
+        task.wait(1.5)
+    end
+end)
+
+-- Upgrade potions / enchants goals (USE_POTION handled by the fast worker below)
+task.spawn(function()
+    while alive() do
+        if rankFarming() then
+            local upP = goalActive(G.UPGRADE_POTION)
+            local upE = goalActive(G.UPGRADE_ENCHANT)
+            pcall(function()
+                local d = getData()
+                local inv = d and d.Inventory or {}
+                if upP then
+                    local tier = upP.PotionTier
+                    for uid, p in pairs(inv.Potion or {}) do
+                        if (not tier or p.tn == tier) and (p._am or 1) >= 5 then
+                            Network.Invoke("UpgradePotionsMachine_Activate", uid, 1); break
+                        end
+                    end
+                end
+                if upE then
+                    local tier = upE.EnchantTier
+                    for uid, e in pairs(inv.Enchant or {}) do
+                        if (not tier or e.tn == tier) and (e._am or 1) >= 5 then
+                            Network.Invoke("UpgradeEnchantsMachine_Activate", uid, 1); break
+                        end
+                    end
+                end
+            end)
+        end
+        task.wait(2)
+    end
+end)
+
+-- Fuse pets
+task.spawn(function()
+    while alive() do
+        if rankFarming() and goalActive(G.FUSE_PETS) then
+            pcall(function()
+                local d = getData()
+                local pets = d and d.Inventory and d.Inventory.Pet or {}
+                local eq = equippedSet(d)
+                for uid, pet in pairs(pets) do
+                    if not eq[uid] and (pet._am or 1) >= 5 then
+                        if RS.Network:FindFirstChild("FuseMachine_Activate") then
+                            Network.Invoke("FuseMachine_Activate", {[uid] = 5})
+                        end
+                        break
+                    end
+                end
+            end)
+        end
+        task.wait(3)
+    end
+end)
+
+-- Event-type goals: spawn the event from an inventory item. Verified remotes (call with
+-- the item's inventory uid, only when standing in the dotted box and no event is already
+-- live in the zone - server replies "There is already something in this area!" otherwise):
+--   Comet_Spawn / CoinJar_Spawn / ItemJar_Spawn  (RemoteFunction, item uid)
+--   MiniPinata_Consume / MiniLuckyBlock_Consume  (RemoteFunction, item uid)
+-- Mini-chests have no spawn remote - they only appear as natural random events, so the
+-- farm worker (which breaks every class) clears them on its own.
+task.spawn(function()
+    local KIND = {
+        [G.BEST_COMET] = "comet", [G.COMET] = "comet", [G.RANDOM_COMET] = "comet",
+        [G.BEST_COIN_JAR] = "jar", [G.COIN_JAR] = "jar", [G.RANDOM_COIN_JAR] = "jar",
+        [G.BEST_PINATA] = "pinata", [G.PINATA] = "pinata", [G.RANDOM_PINATA] = "pinata",
+        [G.BEST_LUCKYBLOCK] = "lucky", [G.LUCKYBLOCK] = "lucky", [G.RANDOM_LUCKYBLOCK] = "lucky",
+    }
+    -- item id substring -> {remote, kind}
+    local ITEM = {
+        {"comet", "Comet_Spawn", "comet"},
+        {"coin jar", "CoinJar_Spawn", "jar"},
+        {"item jar", "ItemJar_Spawn", "jar"},
+        {"mini pinata", "MiniPinata_Consume", "pinata"},
+        {"mini lucky block", "MiniLuckyBlock_Consume", "lucky"},
+    }
+    while alive() do
+        if PR.phase == 2 and PR.mode == "RANK_FARM"
+            and MapCmds and select(2, pcall(MapCmds.IsInDottedBox)) then
+            local want = {}
+            for _, g in ipairs(activeGoals()) do
+                if KIND[g.Type] then want[KIND[g.Type]] = true end
+            end
+            -- is an event already live in this zone?
+            local eventLive = false
+            local zone = currentZone()
+            local folder = workspace:FindFirstChild("__THINGS")
+            folder = folder and folder:FindFirstChild("Breakables")
+            if folder then
+                for _, b in ipairs(folder:GetChildren()) do
+                    local cls = b:GetAttribute("BreakableClass")
+                    if b:GetAttribute("ParentID") == zone and cls and cls ~= "Normal" then
+                        eventLive = true; break
+                    end
+                end
+            end
+            if next(want) and not eventLive then
+                pcall(function()
+                    local misc = (getData() or {}).Inventory
+                    misc = misc and misc.Misc or {}
+                    for uid, item in pairs(misc) do
+                        local iid = type(item.id) == "string" and item.id:lower() or ""
+                        for _, rule in ipairs(ITEM) do
+                            if want[rule[3]] and iid:find(rule[1]) then
+                                task.spawn(function() pcall(Network.Invoke, rule[2], uid) end)
+                                return  -- one event at a time
+                            end
+                        end
+                    end
+                end)
+            end
+        end
+        task.wait(3)
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Buff maintenance - keep the best DPS/luck potions + all fruits running at all times.
+-- Potion inventory ids are bare ("Damage", "Lucky", ...), NOT "Damage Potion".
+-- d.Potions[id] = { [tier] = secondsRemaining }; d.Fruits = active fruits.
+-- ---------------------------------------------------------------------------
+local BUFF_POTIONS = { "Damage", "Lucky", "Coins", "Treasure Hunter", "Diamonds" }
+local FRUITS = { "Apple", "Banana", "Orange", "Pineapple", "Watermelon", "Rainbow" }
+local FruitCmds = safeRequire(C.FruitCmds)
+
+task.spawn(function()
+    while alive() do
+        pcall(function()
+            local d = getData(); if not d then return end
+            local inv = d.Inventory or {}
+            local activeP = d.Potions or {}
+
+            -- highest USABLE tier owned per buff potion (skip tiers the mastery locks)
+            local best = {}
+            for uid, p in pairs(inv.Potion or {}) do
+                local t = p.tn or 1
+                local cur = best[p.id]
+                if canUsePotionTier(t) and (not cur or t > cur.tier) then
+                    best[p.id] = { uid = uid, tier = t }
+                end
+            end
+            for _, id in ipairs(BUFF_POTIONS) do
+                local b = best[id]
+                if b and PotionCmds and PotionCmds.Consume then
+                    local timers = activeP[id]
+                    local runningAtBest = type(timers) == "table" and (timers[tostring(b.tier)] or timers[b.tier])
+                    if not runningAtBest or runningAtBest < 120 then
+                        pcall(PotionCmds.Consume, b.uid)
+                        task.wait(0.15)
+                    end
+                end
+            end
+
+            -- fruits: keep one of each type active (shiny first)
+            local activeF = (FruitCmds and FruitCmds.GetActiveFruits and select(2, pcall(FruitCmds.GetActiveFruits))) or d.Fruits or {}
+            for _, fid in ipairs(FRUITS) do
+                local on = false
+                local af = activeF[fid]
+                if type(af) == "table" and next(af) ~= nil then on = true end
+                if not on then
+                    local shiny, normal
+                    for uid, f in pairs(inv.Fruit or {}) do
+                        if f.id == fid then
+                            if f.sh then shiny = uid elseif not normal then normal = uid end
+                        end
+                    end
+                    local pick = shiny or normal
+                    if pick then
+                        if FruitCmds and FruitCmds.Consume then pcall(FruitCmds.Consume, pick)
+                        else pcall(Network.Fire, "Fruits: Consume", pick, 1) end
+                        task.wait(0.15)
+                    end
+                end
+            end
+        end)
+        task.wait(20)
+    end
+end)
+
+-- Keep the requested enchants equipped, best owned tier, priority = list order.
+-- Enchants_Equip is a RemoteEvent taking ONE uid at a time; slots are limited by rank
+-- (EnchantCmds.GetMaxEquippedEnchants). Only re-fires when the loadout is actually wrong.
+task.spawn(function()
+    local want = Config.EquipEnchants
+    if type(want) ~= "table" or #want == 0 then return end
+    local EnchantCmds = safeRequire(C.EnchantCmds)
+    while alive() do
+        pcall(function()
+            local ench = ((getData() or {}).Inventory or {}).Enchant or {}
+            local maxSlots = (EnchantCmds and EnchantCmds.GetMaxEquippedEnchants
+                and select(2, pcall(EnchantCmds.GetMaxEquippedEnchants))) or 2
+
+            -- pick target uids: best usable tier per wanted name, in list order, capped
+            local targets = {}
+            for _, name in ipairs(want) do
+                if #targets >= maxSlots then break end
+                local bestUid, bestTier
+                for uid, e in pairs(ench) do
+                    if e.id == name then
+                        local t = e.tn or 1
+                        if canUseEnchantTier(t) and (not bestTier or t > bestTier) then
+                            bestUid, bestTier = uid, t
+                        end
+                    end
+                end
+                if bestUid then targets[#targets + 1] = bestUid end
+            end
+            if #targets == 0 then return end
+
+            -- what's equipped now?
+            local equipped = {}
+            local ge = EnchantCmds and EnchantCmds.GetEquipped and select(2, pcall(EnchantCmds.GetEquipped))
+            if type(ge) == "table" then for _, uid in pairs(ge) do equipped[uid] = true end end
+
+            -- already correct? do nothing
+            local same = true
+            for _, uid in ipairs(targets) do if not equipped[uid] then same = false break end end
+            if same then return end
+
+            for slot = 1, maxSlots do pcall(Network.Fire, "Enchants_ClearSlot", slot) end
+            task.wait(0.3)
+            for _, uid in ipairs(targets) do
+                pcall(Network.Fire, "Enchants_Equip", uid)
+                task.wait(0.15)
+            end
+        end)
+        task.wait(30)
+    end
+end)
+
+-- Farm-speed boost: keep a Hasty Flag (faster breakable respawn) + Breakable Sprinklers
+-- stacked to the zone max wherever we're farming. Only one flag TYPE per area, so Hasty
+-- (respawn) is chosen over Strength (damage) since the farm is respawn-limited.
+task.spawn(function()
+    local FF = safeRequire(C.FlexibleFlagCmds) or safeRequire(C.ZoneFlagCmds)
+    local SC = safeRequire(C.SprinklerCmds)
+    while alive() do
+        if inPS99() and (PR.phase == 1 or rankFarming())
+            and MapCmds and select(2, pcall(MapCmds.IsInDottedBox)) then
+            local zone = currentZone()
+            local d = getData()
+            local misc = (d and d.Inventory and d.Inventory.Misc) or {}
+            local function uidOf(name)
+                for uid, it in pairs(misc) do if it.id == name then return uid, (it._am or 1) end end
+            end
+            pcall(function()
+                if FF and zone then
+                    local fuid, fam = uidOf("Hasty Flag")
+                    local fmax = FF.GetMaxPlace and select(2, pcall(FF.GetMaxPlace, "Hasty Flag", zone)) or 5
+                    if fuid and fmax and fmax > 0 then
+                        FF.Consume("Hasty Flag", fuid, math.min(fam, fmax, 10))
+                    end
+                end
+                if SC and zone then
+                    local suid, sam = uidOf("Breakable Sprinkler")
+                    local smax = SC.GetMaxPlace and select(2, pcall(SC.GetMaxPlace, "Breakable Sprinkler", zone)) or 5
+                    if suid and smax and smax > 0 then
+                        SC.Consume("Breakable Sprinkler", suid, math.min(sam, smax, 10))
+                    end
+                end
+            end)
+        end
+        task.wait(20)
+    end
+end)
+
+-- USE_POTION goal: "use N tier-T <PotionID> potions". Match the goal's PotionID; if the
+-- requested tier is mastery-locked, spam the highest usable tier of that id anyway (still
+-- earns mastery XP toward unlocking it). canUsePotionTier is defined near the top.
+task.spawn(function()
+    while alive() do
+        local g = rankFarming() and goalActive(G.USE_POTION)
+        if g and PotionCmds and PotionCmds.Consume then
+            pcall(function()
+                local wantId   = g.PotionID
+                local wantTier = g.PotionTier
+                local need = math.max(1, (g.Amount or 1) - (g.Progress or 0))
+                local inv = (getData() or {}).Inventory or {}
+
+                -- owned tiers of the right potion id
+                local byTier = {}
+                for uid, p in pairs(inv.Potion or {}) do
+                    if (not wantId or p.id == wantId) then
+                        local tn = p.tn or 1
+                        if not byTier[tn] then byTier[tn] = { uid = uid, am = p._am or 1 } end
+                    end
+                end
+
+                -- pick a target tier: the goal's tier if we can use it, else the highest
+                -- usable tier we own (still earns mastery XP toward unlocking the real one)
+                local target
+                if wantTier and byTier[wantTier] and canUsePotionTier(wantTier) then
+                    target = wantTier
+                else
+                    for t = (wantTier or 20), 1, -1 do
+                        if byTier[t] and canUsePotionTier(t) then target = t; break end
+                    end
+                end
+                if not target then return end
+
+                local c = byTier[target]
+                for _ = 1, math.min(c.am, need + 2) do
+                    pcall(PotionCmds.Consume, c.uid)
+                end
+            end)
+        end
+        task.wait(1)
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Rank reward claim (cumulative-stars, single loop)
+-- ---------------------------------------------------------------------------
+local function claimRankRewards()
+    pcall(function()
+        local d = getData()
+        if not (d and d.Rank and RanksUtil and Directory and Directory.Ranks) then return end
+        local rid = RanksUtil.RankIDFromNumber(d.Rank)
+        local rank = rid and Directory.Ranks[rid]
+        if not (rank and rank.Rewards) then return end
+        local redeemed = d.RedeemedRankRewards or {}
+        local stars = d.RankStars or 0
+        local cum = 0
+        for i, reward in ipairs(rank.Rewards) do
+            cum = cum + (tonumber(reward.StarsRequired) or 0)
+            if cum <= stars and not redeemed[tostring(i)] then
+                Network.Fire("Ranks_ClaimReward", i)
+                task.wait(0.15)
+            end
+        end
+    end)
+end
+
+task.spawn(function()
+    local lastStars = -1
+    while alive() do
+        local d = getData()
+        local stars = d and d.RankStars or 0
+        if stars ~= lastStars then lastStars = stars; claimRankRewards() end
+        if Config.AutoGifts then
+            pcall(function()
+                for i = 1, 12 do Network.Invoke("Redeem Free Gift", i); task.wait(0.03) end
+            end)
+            -- free diamond/currency sources that don't need proximity
+            pcall(Network.Invoke, "Login Streaks: Claim")
+            pcall(Network.Fire, "DiamondParty_Claim")
+            pcall(function()
+                local inbox = Network.Invoke("Mailbox: Request")
+                if type(inbox) == "table" and type(inbox.Inbox) == "table" then
+                    local u = {}
+                    for _, m in ipairs(inbox.Inbox) do if m.uuid then u[#u + 1] = m.uuid end end
+                    if #u > 0 then Network.Invoke("RD_Ingest", u) end
+                end
+            end)
+        end
+        task.wait(15)
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Webhook on rank up - runs in BOTH phases, retries once on a Discord 429.
+-- ---------------------------------------------------------------------------
+local function sendWebhook(rank)
+    if not Config.Webhook or Config.Webhook == "" or not _http then return end
+    local body = game:GetService("HttpService"):JSONEncode({
+        username = "DXN Hub",
+        embeds = { {
+            title = "Rank Up",
+            description = ("**%s** reached **Rank %d**"):format(LP.Name, rank),
+            color = 5814783,
+            footer = { text = "DXN Hub - PS99 Auto-Rank" },
+        } },
+    })
+    for _ = 1, 2 do
+        local ok, res = pcall(_http, {
+            Url = Config.Webhook, Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" }, Body = body,
+        })
+        if ok and (type(res) ~= "table" or (res.StatusCode or 200) ~= 429) then return end
+        task.wait(2)
+    end
+end
+
+task.spawn(function()
+    -- first pass records the current rank silently (no ping just for being at rank X)
+    while alive() do
+        local d = getData()
+        local r = d and d.Rank
+        if type(r) == "number" then
+            if PR.lastRank and PR.lastRank > 0 and r > PR.lastRank then
+                sendWebhook(r)
+            end
+            PR.lastRank = r
+        end
+        task.wait(4)
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- PHASE 1 controller - progression
+-- ---------------------------------------------------------------------------
+task.spawn(function()
+    while alive() and PR.phase == 1 do
+        local ok, err = pcall(function()
+            if not inPS99() then PR.status = "not in PS99 - waiting"; return end
+            local gate = nextGate()
+            local nr = RebirthCmds.GetNextRebirth and RebirthCmds.GetNextRebirth()
+            local curW = (WorldsUtil.GetWorldNumber and select(2, pcall(WorldsUtil.GetWorldNumber))) or 1
+
+            -- next gate is in a higher world -> hop worlds (real place teleport; the script
+            -- is in auto-exec so it relaunches itself on the new place).
+            if gate and (gate.WorldNumber or curW) > curW
+                and TeleportMapCmds.CanTeleportToWorld
+                and select(2, pcall(TeleportMapCmds.CanTeleportToWorld, gate.WorldNumber)) then
+                PR.status = ("crossing to World %d"):format(gate.WorldNumber)
+                pcall(TeleportMapCmds.TeleportWorlds, gate.WorldNumber)
+                task.wait(3)
+                return
+            end
+
+            if gate then
+                -- farm target: the highest zone we OWN in this world. You cannot farm or
+                -- teleport into a zone you haven't bought (the game bounces you straight
+                -- back out - "you don't own this zone yet"), so never target the gate
+                -- zone itself. Right after a world cross the only owned zone is
+                -- "<World> Spawn" - that one IS farmable (weak breakables), and its coins
+                -- buy the first real gate. If GetMaxOwnedZone is briefly stale from the
+                -- previous world, fall back to whatever zone we're standing in - but ONLY
+                -- if we actually own it. GetCurrentZone() is purely positional (whichever
+                -- zone folder the character's position falls under) and is NOT gated by
+                -- ownership, so trusting it blindly could park the farm worker (and its
+                -- CFrame-snap movement) in a zone we haven't bought - which is exactly
+                -- what was happening here.
+                local best = bestZoneName()
+                local bz = best and type(ZonesDir) == "table" and ZonesDir[best]
+                if bz and (bz.WorldNumber or curW) == curW then
+                    PR.targetZone = best
+                else
+                    local cz = currentZone()
+                    local czData = getData()
+                    local czOwned = cz and czData and czData.UnlockedZones and czData.UnlockedZones[cz]
+                    if czOwned then
+                        PR.targetZone = cz
+                    end
+                    -- not owned (or unknown) - keep whatever PR.targetZone already was
+                    -- rather than overwrite it with an unverified position
+                end
+                -- rebirth wall: you can only buy zones up to GetNextRebirth().ZoneNumberRequired.
+                -- once the next gate is past that, rebirth then keep buying.
+                local pastWall = nr and (gate.ZoneNumber or 0) > (nr.ZoneNumberRequired or math.huge)
+                if pastWall then
+                    PR.status = ("rebirth %s (need zone %s, at %s)"):format(
+                        tostring(nr.RebirthNumber or "?"), tostring(nr.ZoneNumberRequired), tostring(maxOwnedZoneNumber()))
+                    pcall(function() RebirthCmds.Rebirth() end)
+                    task.wait(2)
+                    return
+                end
+
+                PR.status = ("W%d z%d %s"):format(gate.WorldNumber or 0, gate.ZoneNumber or 0, tostring(gate.ZoneName))
+                local questsOk = select(2, pcall(ZoneCmds.HasCompletedNextZoneQuests)) == true
+                local price = Balancing and Balancing.CalcGatePrice
+                    and select(2, pcall(Balancing.CalcGatePrice, gate)) or nil
+                local have = gate.Currency and CurrencyCmds and CurrencyCmds.Get
+                    and select(2, pcall(CurrencyCmds.Get, gate.Currency)) or nil
+                if questsOk and type(price) == "number" and type(have) == "number" and have >= price then
+                    local okp, res = pcall(function() return Network.Invoke("Zones_RequestPurchase", gate._id) end)
+                    if okp and res then print("[Gay DNX PR] Bought gate: " .. tostring(gate.ZoneName)) end
+                elseif not questsOk then
+                    PR.status = PR.status .. " (doing gate quests)"
+                elseif type(price) == "number" and type(have) == "number" then
+                    PR.status = PR.status .. (" (%s / %s %s)"):format(
+                        tostring(math.floor(have)), tostring(math.floor(price)), tostring(gate.Currency))
+                end
+            else
+                -- no gate left; park in the best (highest) owned zone so the completion
+                -- check below can confirm we're in the final world
+                PR.targetZone = bestZoneName() or PR.targetZone
+                ensureInZone(PR.targetZone)
+            end
+
+            -- completion check
+            if (RebirthCmds.GetNextRebirth and RebirthCmds.GetNextRebirth() == nil)
+                and nextGate() == nil
+                and WorldsUtil.GetWorldNumber() == MAX_WORLD then
+                PR.phase = 2
+                PR.status = "phase 2"
+                print("[Gay DNX PR] === PHASE 2: AUTO-RANK ===")
+            end
+        end)
+        if not ok then warn("[Gay DNX PR] phase1: " .. tostring(err)) end
+        task.wait(0.5)
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- PHASE 2 controller - auto-rank + rare-hatch detour
+-- ---------------------------------------------------------------------------
+task.spawn(function()
+    while alive() and PR.phase ~= 2 do task.wait(1) end
+    refreshBestEgg()
+    print("[Gay DNX PR] Auto-rank running. Best egg: " .. tostring(PR.bestEggId))
+
+    while alive() do
+        local ok, err = pcall(function()
+            if not inPS99() then PR.status = "not in PS99 - waiting"; return end
+            local d = getData()
+
+            if KICK_RANK and d and d.Rank and d.Rank >= KICK_RANK then
+                pcall(function() LP:Kick("[PR] Goal reached: Rank " .. tostring(d.Rank)) end)
+                return
+            end
+            if STOP_RANK and d and d.Rank and d.Rank >= STOP_RANK then
+                PR.status = "stopped @ rank " .. tostring(d.Rank)
+                PR.targetZone = nil
+                task.wait(5)
+                return
+            end
+            if RankCmds and RankCmds.IsMaxRank and select(2, pcall(RankCmds.IsMaxRank)) then
+                PR.status = "MAX RANK"
+                return
+            end
+
+            -- "Hatch N Legendary (or above)" -> pause everything, detour to the
+            -- Bloomcourt Terrace Egg (World 4, in front of the egg), hatch till done.
+            local rareGoal = goalActive(G.HATCH_RARE_PET)
+            if rareGoal then
+                PR.mode = "RARE_HATCH"
+                PR.targetZone = RARE_HATCH_ZONE
+                PR.status = ("detour: hatching %s  (%d/%d)")
+                    :format(RARE_HATCH_EGG, rareGoal.Progress or 0, rareGoal.Amount or 0)
+                return
+            end
+
+            -- "Hatch N of your best egg" / "Hatch N from <egg>" - hatching needs proximity,
+            -- and the passive hatch worker fires from wherever we're farming ("too far
+            -- away"). Detour: pause farming, snap onto the best egg we can reach in this
+            -- world (unlocking it if needed), hatch till the goal clears.
+            local hatchGoal = goalActive(G.BEST_EGG, G.EGG, G.HATCH_CUSTOM_EGG)
+            if hatchGoal then
+                local num, id
+                if (hatchGoal.Type == G.EGG or hatchGoal.Type == G.HATCH_CUSTOM_EGG)
+                    and hatchGoal.EggID then
+                    id = hatchGoal.EggID
+                    num = tonumber((EggsDir[id] or {}).eggNumber)
+                    -- only reachable if it's in this world
+                    if tonumber((EggsDir[id] or {}).worldNumber or (EggsDir[id] or {}).WorldNumber)
+                        ~= (select(2, pcall(WorldsUtil.GetWorldNumber)) or 1) then
+                        num, id = nil, nil
+                    end
+                    -- and only if we've actually unlocked its zone - the capsule/zone
+                    -- geometry streams in regardless of ownership, so without this the
+                    -- bot would teleport into a zone it doesn't own trying to reach it
+                    if num then
+                        local zn = (EggsDir[id] or {}).zoneNumber
+                        local zone = zn and zoneForZoneNumber(zn)
+                        if zone and not (getData().UnlockedZones or {})[zone.ZoneName] then
+                            num, id = nil, nil
+                        end
+                    end
+                end
+                if not num then num, id = bestReachableEgg() end
+                if num and id then
+                    PR.mode = "EGG_HATCH"
+                    PR.detourEggNum, PR.detourEggId = num, id
+                    PR.targetZone = zoneNameForZoneNumber((EggsDir[id] or {}).zoneNumber)
+                    PR.status = ("detour: hatching egg #%d %s  (%d/%d)")
+                        :format(num, tostring(id), hatchGoal.Progress or 0, hatchGoal.Amount or 0)
+                    return
+                end
+            end
+
+            PR.mode = "RANK_FARM"
+            PR.targetZone = bestZoneName() or PR.targetZone
+            local titles = {}
+            for _, g in ipairs(activeGoals()) do
+                titles[#titles + 1] = (QuestCmds and QuestCmds.MakeTitle and select(2, pcall(QuestCmds.MakeTitle, g))) or ("type " .. tostring(g.Type))
+            end
+            PR.status = "rank " .. tostring(d and d.Rank) .. " | " .. table.concat(titles, " / ")
+        end)
+        if not ok then warn("[Gay DNX PR] phase2: " .. tostring(err)) end
+        task.wait(1)
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Full-screen overlay UI  (Gay DNX rainbow theme — toggle: Right Shift)
+-- ---------------------------------------------------------------------------
+task.spawn(function()
+    local gui = LP:WaitForChild("PlayerGui")
+    for _, n in ipairs({ "PRBotUI", "DXNHubUI", "GayDNXPRUI" }) do
+        local o = gui:FindFirstChild(n); if o then o:Destroy() end
+    end
+
+    local DISCORD = "discord.gg/CU3TMcJYG3"
+    local BG      = Color3.fromRGB(12, 10, 18)
+    local CARD    = Color3.fromRGB(22, 18, 32)
+    local TXT     = Color3.fromRGB(245, 240, 255)
+    local DIM     = Color3.fromRGB(180, 160, 210)
+    local START   = os.clock()
+    local startRank
+
+    local function new(cls, props, parent)
+        local i = Instance.new(cls)
+        for k, v in pairs(props or {}) do i[k] = v end
+        if parent then i.Parent = parent end
+        return i
+    end
+    local function corner(p, r) new("UICorner", { CornerRadius = UDim.new(0, r or 12) }, p) end
+    local function stroke(p, c, t)
+        return new("UIStroke", {
+            Color = c or Color3.fromRGB(48, 32, 72),
+            Thickness = t or 1.5,
+            Transparency = 0.15,
+        }, p)
+    end
+
+    local function fmt(n)
+        n = tonumber(n) or 0
+        local neg = n < 0; n = math.abs(n)
+        local u = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "De" }
+        local i = 1
+        while n >= 1000 and i < #u do n = n / 1000; i = i + 1 end
+        local s = (i == 1) and tostring(math.floor(n)) or string.format("%.2f%s", n, u[i])
+        return (neg and "-" or "") .. s
+    end
+    local function hms(sec)
+        sec = math.floor(sec)
+        return string.format("%02d:%02d:%02d", sec // 3600, (sec % 3600) // 60, sec % 60)
+    end
+
+    local sg = new("ScreenGui", {
+        Name = "GayDNXPRUI", ResetOnSpawn = false, IgnoreGuiInset = true,
+        DisplayOrder = 2147483647, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }, gui)
+
+    local root = new("Frame", { Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = BG,
+        BackgroundTransparency = Config.UltraFPS and 0 or 0.18, BorderSizePixel = 0 }, sg)
+    new("UIGradient", { Rotation = 45, Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(10, 6, 16)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(18, 10, 28)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(28, 12, 40)),
+    }) }, root)
+
+    local glow = new("ImageLabel", { Size = UDim2.new(0, 900, 0, 900), Position = UDim2.new(0.5, -450, 0, -350),
+        BackgroundTransparency = 1, Image = "rbxassetid://5028857084", ImageColor3 = Color3.fromHSV(0, 0.9, 1),
+        ImageTransparency = 0.88, ScaleType = Enum.ScaleType.Fit }, root)
+
+    -- header
+    local header = new("Frame", { Size = UDim2.new(0, 620, 0, 92), Position = UDim2.new(0.5, -310, 0, 60),
+        BackgroundTransparency = 1 }, root)
+    local mark = new("TextLabel", { Size = UDim2.new(1, 0, 0, 50), BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBlack, Text = "GAY DNX HUB", TextSize = 42, TextColor3 = Color3.fromHSV(0, 0.9, 1) }, header)
+    new("TextLabel", { Size = UDim2.new(1, 0, 0, 22), Position = UDim2.new(0, 0, 0, 52),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, Text = "PET SIMULATOR 99  ·  PROGRESSION / AUTO-RANK  🌈",
+        TextSize = 13, TextColor3 = DIM }, header)
+
+    -- status pill
+    local pill = new("Frame", { Size = UDim2.new(0, 560, 0, 40), Position = UDim2.new(0.5, -280, 0, 172),
+        BackgroundColor3 = CARD }, root)
+    corner(pill, 20)
+    local pillStroke = stroke(pill, Color3.fromHSV(0, 0.9, 1), 1.5)
+    local statusLbl = new("TextLabel", { Size = UDim2.new(1, -30, 1, 0), Position = UDim2.new(0, 15, 0, 0),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamSemibold, TextSize = 13, TextColor3 = TXT,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Text = "starting..." }, pill)
+
+    -- stat grid
+    local grid = new("Frame", { Size = UDim2.new(0, 720, 0, 250), Position = UDim2.new(0.5, -360, 0, 232),
+        BackgroundTransparency = 1 }, root)
+    new("UIGridLayout", { CellSize = UDim2.new(0, 172, 0, 74), CellPadding = UDim2.new(0, 10, 0, 10),
+        SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Center }, grid)
+
+    local cells, headers, cardStrokes = {}, {}, {}
+    local function card(label, order)
+        local c = new("Frame", { BackgroundColor3 = CARD, LayoutOrder = order }, grid)
+        corner(c, 12)
+        cardStrokes[#cardStrokes + 1] = stroke(c, Color3.fromRGB(48, 32, 72), 1)
+        headers[label] = new("TextLabel", { Size = UDim2.new(1, -20, 0, 16), Position = UDim2.new(0, 12, 0, 12),
+            BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, Text = label:upper(), TextSize = 11,
+            TextColor3 = DIM, TextXAlignment = Enum.TextXAlignment.Left }, c)
+        local v = new("TextLabel", { Size = UDim2.new(1, -20, 0, 26), Position = UDim2.new(0, 12, 0, 34),
+            BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "-", TextSize = 20, TextColor3 = TXT,
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, c)
+        cells[label] = v
+        return v
+    end
+    for i, l in ipairs({ "Phase", "World", "Zone", "Rank", "Stars", "Rebirths",
+        "Diamonds", "Gate", "Pets", "Zones", "Runtime", "Rank / hr" }) do
+        card(l, i)
+    end
+
+    -- discord footer
+    local foot = new("Frame", { Size = UDim2.new(0, 420, 0, 46), Position = UDim2.new(0.5, -210, 1, -80),
+        BackgroundColor3 = CARD }, root)
+    corner(foot, 23)
+    local footStroke = stroke(foot, Color3.fromHSV(0.15, 0.8, 1), 1.5)
+    new("TextLabel", { Size = UDim2.new(1, -110, 1, 0), Position = UDim2.new(0, 18, 0, 0),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamSemibold, TextSize = 15, TextColor3 = TXT,
+        TextXAlignment = Enum.TextXAlignment.Left, Text = DISCORD }, foot)
+    local copyBtn = new("TextButton", { Size = UDim2.new(0, 84, 0, 30), Position = UDim2.new(1, -94, 0.5, -15),
+        BackgroundColor3 = Color3.fromHSV(0, 0.9, 1), Font = Enum.Font.GothamBold, Text = "COPY", TextSize = 12,
+        TextColor3 = Color3.fromRGB(12, 10, 18), AutoButtonColor = true }, foot)
+    corner(copyBtn, 8)
+    copyBtn.Activated:Connect(function()
+        local clip = setclipboard or toclipboard or (syn and syn.write_clipboard) or writeclipboard
+        if clip then pcall(clip, "https://" .. DISCORD) end
+        copyBtn.Text = "COPIED"
+        task.delay(1.2, function() if copyBtn then copyBtn.Text = "COPY" end end)
+    end)
+
+    new("TextLabel", { Size = UDim2.new(0, 280, 0, 16), Position = UDim2.new(0.5, -140, 1, -26),
+        BackgroundTransparency = 1, Font = Enum.Font.Gotham, Text = "Right Shift  ·  minimise  ·  Gay DNX",
+        TextSize = 11, TextColor3 = DIM }, root)
+
+    -- minimised badge
+    local badge = new("TextButton", { Size = UDim2.new(0, 190, 0, 42), Position = UDim2.new(0, 16, 0, 46),
+        BackgroundColor3 = CARD, Visible = false, AutoButtonColor = false, Text = "", ZIndex = 50 }, sg)
+    corner(badge, 10)
+    local badgeStroke = stroke(badge, Color3.fromHSV(0, 0.9, 1), 1.5)
+    local bTitle = new("TextLabel", { Size = UDim2.new(1, -16, 0, 15), Position = UDim2.new(0, 12, 0, 6),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "GAY DNX HUB", TextSize = 12,
+        TextColor3 = Color3.fromHSV(0, 0.9, 1), TextXAlignment = Enum.TextXAlignment.Left }, badge)
+    local bInfo = new("TextLabel", { Size = UDim2.new(1, -16, 0, 14), Position = UDim2.new(0, 12, 0, 21),
+        BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, Text = "running...", TextSize = 11,
+        TextColor3 = DIM, TextXAlignment = Enum.TextXAlignment.Left }, badge)
+
+    local function setMinimised(min)
+        root.Visible = not min
+        badge.Visible = min
+    end
+    badge.Activated:Connect(function() setMinimised(false) end)
+    game:GetService("UserInputService").InputBegan:Connect(function(i, gpe)
+        if not gpe and i.KeyCode == Enum.KeyCode.RightShift then setMinimised(root.Visible) end
+    end)
+
+    -- live rainbow cycle
+    task.spawn(function()
+        local hue = 0
+        while alive() and sg.Parent do
+            hue = (hue + 0.008) % 1
+            local col = Color3.fromHSV(hue, 0.9, 1)
+            local col2 = Color3.fromHSV((hue + 0.12) % 1, 0.8, 1)
+            if mark then mark.TextColor3 = col end
+            if bTitle then bTitle.TextColor3 = col end
+            if pillStroke then pillStroke.Color = col end
+            if footStroke then footStroke.Color = col2 end
+            if badgeStroke then badgeStroke.Color = col end
+            if copyBtn then copyBtn.BackgroundColor3 = col end
+            if glow then glow.ImageColor3 = col end
+            for _, cs in ipairs(cardStrokes) do
+                cs.Color = Color3.fromHSV((hue + 0.2) % 1, 0.55, 0.85)
+            end
+            task.wait(0.04)
+        end
+    end)
+
+    while alive() and sg.Parent do
+        local d = getData() or {}
+        local rank = tonumber(d.Rank)
+        if rank and not startRank then startRank = rank end
+        local elapsed = os.clock() - START
+        local rph = (rank and startRank and elapsed > 0) and ((rank - startRank) / (elapsed / 3600)) or 0
+
+        cells["Phase"].Text     = PR.phase == 1 and "PROGRESSION" or ("AUTO-RANK" .. (PR.mode == "RARE_HATCH" and " *" or ""))
+        cells["World"].Text     = ("%s / %d"):format(tostring(WorldsUtil.GetWorldNumber and select(2, pcall(WorldsUtil.GetWorldNumber)) or "?"), MAX_WORLD)
+        cells["Zone"].Text      = tostring(currentZone() or "-")
+        cells["Rank"].Text      = tostring(rank or "-")
+        cells["Stars"].Text     = tostring(d.RankStars or "-")
+        cells["Rebirths"].Text  = tostring(d.Rebirths or 0)
+        cells["Diamonds"].Text  = fmt(CurrencyCmds and CurrencyCmds.Get and select(2, pcall(CurrencyCmds.Get, "Diamonds")))
+        -- Phase 1: % to next zone gate.  Phase 2: % to next rank (stars).
+        if PR.phase == 2 then
+            headers["Gate"].Text = "RANK"
+            local total = 0
+            if RanksUtil and Directory and Directory.Ranks and rank then
+                local rid = RanksUtil.RankIDFromNumber(rank)
+                local rk = rid and Directory.Ranks[rid]
+                for _, rw in ipairs((rk and rk.Rewards) or {}) do
+                    total = total + (tonumber(rw.StarsRequired) or 0)
+                end
+            end
+            local have = d.RankStars or 0
+            cells["Gate"].Text = (total > 0) and (math.min(100, math.floor(have / total * 100)) .. "%") or "-"
+        else
+            headers["Gate"].Text = "GATE"
+            local _, nz = pcall(function() return select(2, ZoneCmds.GetNextZone()) end)
+            if type(nz) == "table" and nz.Currency and Balancing and CurrencyCmds then
+                local have = select(2, pcall(CurrencyCmds.Get, nz.Currency)) or 0
+                local need = select(2, pcall(Balancing.CalcGatePrice, nz)) or 0
+                cells["Gate"].Text = (need > 0) and (math.min(100, math.floor(have / need * 100)) .. "%") or "-"
+            else
+                cells["Gate"].Text = "DONE"
+            end
+        end
+        cells["Pets"].Text      = tostring((function() local n = 0 for _ in pairs((d.Inventory or {}).Pet or {}) do n = n + 1 end return n end)())
+        cells["Zones"].Text     = tostring((function() local n = 0 for _ in pairs(d.UnlockedZones or {}) do n = n + 1 end return n end)())
+        cells["Runtime"].Text   = hms(elapsed)
+        cells["Rank / hr"].Text = string.format("%.1f", rph)
+        statusLbl.Text = tostring(PR.status or "...")
+        bInfo.Text = ("%s  ·  Rank %s"):format(
+            PR.phase == 1 and "Progressing" or "Auto-Rank", tostring(rank or "-"))
+        task.wait(0.5)
+    end
+end)
+
+print("[Gay DNX PR] Loaded. Phase 1 (progression) starting...")
+-- gg
