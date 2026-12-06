@@ -17,4 +17,4 @@ you use it as normal scripts except you just use my loadstring
 ### ps99 script
 
 ```lua
-loadstring(game:HttpGet("[https://raw.githubusercontent.com/hello12339/dxnhub-crack/refs/heads/main/ps99](https://raw.githubusercontent.com/hello12339/dxnhub-crack/refs/heads/main/ps99)", true))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/hello12339/dxnhub-crack/refs/heads/main/ps99", true))()
